@@ -55,3 +55,10 @@ jobs:
     with:
       ref: ${{ needs.release-please.outputs.tag_name }}
     secrets: inherit
+
+  release-zig:
+    needs: release-please
+    if: ${{ needs.release-please.outputs.release_created == 'true' }}
+    uses: ./.github/workflows/release-zig.yml
+    with:
+      ref: ${{ needs.release-please.outputs.tag_name }}
