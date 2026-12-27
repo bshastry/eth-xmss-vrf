@@ -371,12 +371,16 @@ mod proving {
             let (level, first, last) = layer(&range);
             let end = last + 1;
             let count = (end - first) as usize;
-            // A chunk of cached nodes at a time, so batched SHAKE256 fills SIMD lanes.
-            let chunk = (1usize << CHUNK_LOG >> level).max(1);
+            let avail = std::thread::available_parallelism().map_or(1, usize::from);
+            // A chunk of cached nodes at a time, so batched SHAKE256 fills SIMD lanes; shrink
+            // down to at least one 1,024-slot secret batch when needed for dynamic load balancing.
+            let min_chunk = (1usize << SECRET_BATCH_LOG >> level).max(1);
+            let mut chunk = (1usize << CHUNK_LOG >> level).max(1);
+            while chunk > min_chunk && count.div_ceil(chunk) < avail.saturating_mul(4) {
+                chunk = (chunk / 2).max(min_chunk);
+            }
             let num_chunks = count.div_ceil(chunk);
-            let threads = std::thread::available_parallelism()
-                .map_or(1, usize::from)
-                .min(num_chunks);
+            let threads = avail.min(num_chunks);
 
             let mut cache = vec![[0u8; VALUE_LEN]; count];
             if threads <= 1 {
@@ -388,15 +392,26 @@ mod proving {
                     dst.copy_from_slice(levels.pop().expect("a subtree has a top level").as_slice());
                 }
             } else {
-                let chunks_per_thread = num_chunks.div_ceil(threads);
-                let nodes_per_thread = chunks_per_thread * chunk;
+                let work = std::sync::Mutex::new((first, cache.as_mut_slice()));
                 let range_ref = &range;
                 std::thread::scope(|scope| {
-                    for (t, slice) in cache.chunks_mut(nodes_per_thread).enumerate() {
-                        let base_j = first + (t * nodes_per_thread) as u64;
+                    for _ in 0..threads {
+                        let work = &work;
                         scope.spawn(move || {
-                            for (c, dst) in slice.chunks_mut(chunk).enumerate() {
-                                let j = base_j + (c * chunk) as u64;
+                            loop {
+                                let (j, dst) = {
+                                    let mut guard = work.lock().unwrap();
+                                    let slice = core::mem::take(&mut guard.1);
+                                    if slice.is_empty() {
+                                        break;
+                                    }
+                                    let take = chunk.min(slice.len());
+                                    let (mine, rest) = slice.split_at_mut(take);
+                                    let j = guard.0;
+                                    guard.0 += take as u64;
+                                    guard.1 = rest;
+                                    (j, mine)
+                                };
                                 let below = j << level..(j + dst.len() as u64) << level;
                                 let (mut secs, mut levels) =
                                     subtrees(seed, range_ref, below, level);

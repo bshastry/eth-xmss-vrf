@@ -8,6 +8,7 @@
 //! on each signature.
 
 use core::ops::RangeInclusive;
+use std::sync::Mutex;
 
 use super::primitives::{
     ADRS_KEYS, ADRS_SURROGATE, ADRS_WOTS_PRF, adrs, chain_adrs, node_adrs, truncate, wots_pk_adrs,
@@ -215,32 +216,58 @@ pub(super) struct Tree {
 
 impl Tree {
     fn build(pp: &PublicParam, seed: &Seed, log_lifetime: u32) -> Self {
-        let count = cached_nodes(log_lifetime);
-        let threads = std::thread::available_parallelism()
-            .map_or(1, usize::from)
-            .min(count);
-        let mut cached = vec![[0u8; N]; count];
+        let avail = std::thread::available_parallelism().map_or(1, usize::from);
+        let b = log_lifetime as usize;
+        // Minimum 32 leaves per work unit so SIMD WOTS batching stays full; shrink below
+        // CACHED_LEVEL when needed to yield ~4x threads work units for dynamic load balancing.
+        const MIN_UNIT_LOG: usize = 5;
+        let mut unit_log = b.min(CACHED_LEVEL);
+        while unit_log > MIN_UNIT_LOG && (1usize << (b - unit_log)) < avail.saturating_mul(4) {
+            unit_log -= 1;
+        }
+        let unit_count = 1usize << (b - unit_log);
+        let unit_leaves = 1usize << unit_log;
+        let threads = avail.min(unit_count);
+
+        let mut unit_roots = vec![[0u8; N]; unit_count];
         if threads <= 1 {
-            for (j, slot) in cached.iter_mut().enumerate() {
-                *slot =
-                    subtree(pp, seed, log_lifetime, (j as u32) << CACHED_LEVEL)[CACHED_LEVEL][0];
+            for (u, slot) in unit_roots.iter_mut().enumerate() {
+                let first = ((u as u64) << unit_log) as LeafIndex;
+                let base = wots_public_leaves(pp, seed, first, unit_leaves);
+                *slot = build_levels(pp, seed, first, 0, unit_log, base)[unit_log][0];
             }
         } else {
-            let chunk_size = count.div_ceil(threads);
+            let work = Mutex::new((0usize, unit_roots.as_mut_slice()));
             std::thread::scope(|scope| {
-                for (chunk_idx, chunk) in cached.chunks_mut(chunk_size).enumerate() {
-                    let start = (chunk_idx * chunk_size) as u32;
+                for _ in 0..threads {
+                    let work = &work;
                     scope.spawn(move || {
-                        for (offset, slot) in chunk.iter_mut().enumerate() {
-                            let j = start + offset as u32;
-                            *slot = subtree(pp, seed, log_lifetime, j << CACHED_LEVEL)
-                                [CACHED_LEVEL][0];
+                        loop {
+                            let (u, slot) = {
+                                let mut guard = work.lock().unwrap();
+                                let slice = core::mem::take(&mut guard.1);
+                                let Some((first_slot, rest)) = slice.split_first_mut() else {
+                                    break;
+                                };
+                                let u = guard.0;
+                                guard.0 += 1;
+                                guard.1 = rest;
+                                (u, first_slot)
+                            };
+                            let first = ((u as u64) << unit_log) as LeafIndex;
+                            let base = wots_public_leaves(pp, seed, first, unit_leaves);
+                            *slot = build_levels(pp, seed, first, 0, unit_log, base)[unit_log][0];
                         }
                     });
                 }
             });
         }
-        Self::from_cached_level(pp, seed, log_lifetime, cached)
+        let mut levels = build_levels(pp, seed, 0, unit_log, LOG_LIFETIME, unit_roots);
+        let upper = levels.split_off(CACHED_LEVEL - unit_log);
+        Self {
+            log_lifetime,
+            upper,
+        }
     }
 
     #[cfg(feature = "gpu")]
