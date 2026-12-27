@@ -132,6 +132,56 @@ impl SecretKey {
         Ok(key)
     }
 
+    /// Derives a key over leaf indices `0..2^log_lifetime` (`log_lifetime <= 32`) using hybrid
+    /// CPU+GPU execution where CPU SIMD worker threads and the GPU concurrently fill disjoint
+    /// slices of the cached level-10 Merkle tree.
+    ///
+    /// Produces the exact same public key and cache bytes as [`Self::from_seed`] and
+    /// [`Self::from_seed_gpu`]. Pass `32` ([`LOG_LIFETIME`]) for the full `2^32`-leaf tree;
+    /// smaller values build a pruned key with a distinct public key. Never reuse one seed with
+    /// two different values of `log_lifetime`.
+    ///
+    /// Note: on integrated GPUs that share a power/thermal envelope (TDP) with the CPU, running
+    /// all CPU cores alongside the GPU may throttle GPU clocks; prefer [`Self::from_seed_gpu`] if
+    /// benchmarks show lower throughput on a shared-TDP device.
+    ///
+    /// The caller retains ownership of `seed` and is responsible for zeroizing it when no longer
+    /// needed.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`Error::InvalidLogLifetime`] when `log_lifetime > 32`, or [`Error::Gpu`] if
+    /// GPU execution fails.
+    #[cfg(feature = "gpu")]
+    pub fn from_seed_hybrid(
+        gpu: &crate::GpuKeygen,
+        seed: &Seed,
+        log_lifetime: u32,
+    ) -> Result<Self, Error> {
+        let Some(leaves) = leaf_range(log_lifetime) else {
+            return Err(Error::InvalidLogLifetime { log_lifetime });
+        };
+        let (public_param, mut sk_prf) = key_values(seed, &leaves);
+        let tree = match Tree::build_hybrid(gpu, &public_param, seed, log_lifetime) {
+            Ok(tree) => tree,
+            Err(err) => {
+                wipe(&mut sk_prf);
+                return Err(err);
+            }
+        };
+        let key = Self {
+            key_seed: *seed,
+            sk_prf,
+            public_key: PublicKey {
+                public_param,
+                merkle_root: tree.root(),
+            },
+            tree,
+        };
+        wipe(&mut sk_prf);
+        Ok(key)
+    }
+
     /// Encodes the key as its 32-byte secret seed.
     #[must_use]
     pub fn to_bytes(&self) -> Seed {
@@ -289,6 +339,30 @@ impl Tree {
             return Ok(Self::build(pp, seed, log_lifetime));
         }
         let cached = gpu.compute_xmss_cached_level(pp, seed, cached_nodes(log_lifetime))?;
+        Ok(Self::from_cached_level(pp, seed, log_lifetime, cached))
+    }
+
+    #[cfg(feature = "gpu")]
+    fn build_hybrid(
+        gpu: &crate::GpuKeygen,
+        pp: &PublicParam,
+        seed: &Seed,
+        log_lifetime: u32,
+    ) -> Result<Self, crate::Error> {
+        if (log_lifetime as usize) < CACHED_LEVEL {
+            return Ok(Self::build(pp, seed, log_lifetime));
+        }
+        let mut cached = vec![[0u8; N]; cached_nodes(log_lifetime)];
+        gpu.compute_xmss_cached_level_hybrid(pp, seed, &mut cached, |offset, dst| {
+            for (k, slot) in dst.iter_mut().enumerate() {
+                *slot = subtree_chunk_root(
+                    pp,
+                    seed,
+                    ((offset + k) as u32) << CACHED_LEVEL,
+                    CACHED_LEVEL,
+                );
+            }
+        })?;
         Ok(Self::from_cached_level(pp, seed, log_lifetime, cached))
     }
 

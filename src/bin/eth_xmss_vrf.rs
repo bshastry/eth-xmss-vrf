@@ -16,14 +16,15 @@ use zeroize::Zeroize;
 
 const USAGE: &str = "\
 Usage:
-  eth-xmss-vrf xmss keygen --out <DIR> [--b <0..=32>] [--seed-file <PATH>] [--gpu] [--force]
-  eth-xmss-vrf vrf  keygen --out <DIR> [--first <u32> --last <u32>] [--seed-file <PATH>] [--gpu] [--force]
+  eth-xmss-vrf xmss keygen --out <DIR> [--b <0..=32>] [--seed-file <PATH>] [--gpu | --hybrid] [--force]
+  eth-xmss-vrf vrf  keygen --out <DIR> [--first <u32> --last <u32>] [--seed-file <PATH>] [--gpu | --hybrid] [--force]
 
 XMSS options:
   --out <DIR>         Output directory for seed.bin, public_key.bin, and cache.bin
   --b <0..=32>        Tree pruning height (2^b leaves; default: 32)
   --seed-file <PATH>  Read a 32-byte raw seed from PATH instead of generating one
   --gpu               Use wgpu GPU acceleration (requires building with --features gpu)
+  --hybrid            Use hybrid CPU+GPU pipelined keygen (requires building with --features gpu)
   --force             Overwrite existing files in --out
 
 VRF options:
@@ -32,6 +33,7 @@ VRF options:
   --last <u32>        Last slot covered (inclusive; must be paired with --first)
   --seed-file <PATH>  Read a 32-byte raw seed from PATH instead of generating one
   --gpu               Use wgpu GPU acceleration (requires building with --features gpu)
+  --hybrid            Use hybrid CPU+GPU pipelined keygen (requires building with --features gpu)
   --force             Overwrite existing files in --out
 
   -h, --help          Show this help message";
@@ -45,11 +47,18 @@ impl Drop for ZeroizingSeed {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComputeMode {
+    Cpu,
+    Gpu,
+    Hybrid,
+}
+
 struct XmssKeygenArgs {
     out_dir: PathBuf,
     b: u32,
     seed_file: Option<PathBuf>,
-    gpu: bool,
+    mode: ComputeMode,
     force: bool,
 }
 
@@ -58,7 +67,7 @@ struct VrfKeygenArgs {
     first: u32,
     last: u32,
     seed_file: Option<PathBuf>,
-    gpu: bool,
+    mode: ComputeMode,
     force: bool,
 }
 
@@ -67,6 +76,7 @@ fn parse_xmss_keygen_args(mut args: impl Iterator<Item = String>) -> Result<Xmss
     let mut b: u32 = xmss::LOG_LIFETIME as u32;
     let mut seed_file: Option<PathBuf> = None;
     let mut gpu = false;
+    let mut hybrid = false;
     let mut force = false;
 
     while let Some(flag) = args.next() {
@@ -89,6 +99,7 @@ fn parse_xmss_keygen_args(mut args: impl Iterator<Item = String>) -> Result<Xmss
                 seed_file = Some(PathBuf::from(val));
             }
             "--gpu" => gpu = true,
+            "--hybrid" => hybrid = true,
             "--force" => force = true,
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -98,12 +109,21 @@ fn parse_xmss_keygen_args(mut args: impl Iterator<Item = String>) -> Result<Xmss
         }
     }
 
+    if gpu && hybrid {
+        return Err("--gpu and --hybrid are mutually exclusive".to_owned());
+    }
+    let mode = match (gpu, hybrid) {
+        (true, false) => ComputeMode::Gpu,
+        (false, true) => ComputeMode::Hybrid,
+        _ => ComputeMode::Cpu,
+    };
+
     let out_dir = out_dir.ok_or("missing required --out <DIR>")?;
     Ok(XmssKeygenArgs {
         out_dir,
         b,
         seed_file,
-        gpu,
+        mode,
         force,
     })
 }
@@ -114,6 +134,7 @@ fn parse_vrf_keygen_args(mut args: impl Iterator<Item = String>) -> Result<VrfKe
     let mut last: Option<u32> = None;
     let mut seed_file: Option<PathBuf> = None;
     let mut gpu = false;
+    let mut hybrid = false;
     let mut force = false;
 
     while let Some(flag) = args.next() {
@@ -141,6 +162,7 @@ fn parse_vrf_keygen_args(mut args: impl Iterator<Item = String>) -> Result<VrfKe
                 seed_file = Some(PathBuf::from(val));
             }
             "--gpu" => gpu = true,
+            "--hybrid" => hybrid = true,
             "--force" => force = true,
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -149,6 +171,15 @@ fn parse_vrf_keygen_args(mut args: impl Iterator<Item = String>) -> Result<VrfKe
             other => return Err(format!("unknown argument: {other}")),
         }
     }
+
+    if gpu && hybrid {
+        return Err("--gpu and --hybrid are mutually exclusive".to_owned());
+    }
+    let mode = match (gpu, hybrid) {
+        (true, false) => ComputeMode::Gpu,
+        (false, true) => ComputeMode::Hybrid,
+        _ => ComputeMode::Cpu,
+    };
 
     let (first, last) = match (first, last) {
         (Some(f), Some(l)) => (f, l),
@@ -164,7 +195,7 @@ fn parse_vrf_keygen_args(mut args: impl Iterator<Item = String>) -> Result<VrfKe
         first,
         last,
         seed_file,
-        gpu,
+        mode,
         force,
     })
 }
@@ -311,44 +342,72 @@ fn generate_xmss_key(
     args: &XmssKeygenArgs,
     seed: ZeroizingSeed,
 ) -> Result<xmss::SecretKey, String> {
-    if args.gpu {
-        #[cfg(feature = "gpu")]
-        {
-            let gpu = xmss::GpuKeygen::new().map_err(|e| e.to_string())?;
+    match args.mode {
+        ComputeMode::Gpu | ComputeMode::Hybrid => {
+            #[cfg(feature = "gpu")]
+            {
+                let gpu = xmss::GpuKeygen::new().map_err(|e| e.to_string())?;
+                if args.mode == ComputeMode::Hybrid {
+                    let cpu_workers = std::thread::available_parallelism()
+                        .map_or(1, usize::from)
+                        .saturating_sub(1)
+                        .max(1);
+                    eprintln!(
+                        "Generating leanXMSS key (b={}, 2^{} leaves) in hybrid CPU+GPU mode ({cpu_workers} CPU workers + {} via {})...",
+                        args.b,
+                        args.b,
+                        gpu.adapter_name(),
+                        gpu.backend_name()
+                    );
+                    xmss::SecretKey::from_seed_hybrid(&gpu, &seed.0, args.b)
+                        .map_err(|e| e.to_string())
+                } else {
+                    eprintln!(
+                        "Generating leanXMSS key (b={}, 2^{} leaves) on GPU ({} via {})...",
+                        args.b,
+                        args.b,
+                        gpu.adapter_name(),
+                        gpu.backend_name()
+                    );
+                    xmss::SecretKey::from_seed_gpu(&gpu, &seed.0, args.b)
+                        .map_err(|e| e.to_string())
+                }
+            }
+            #[cfg(not(feature = "gpu"))]
+            {
+                let flag = if args.mode == ComputeMode::Hybrid {
+                    "--hybrid"
+                } else {
+                    "--gpu"
+                };
+                drop(seed);
+                Err(format!(
+                    "{flag} requires building with --features gpu (e.g. `cargo run --release --features gpu -- xmss keygen ...`)"
+                ))
+            }
+        }
+        ComputeMode::Cpu => {
+            let threads = std::thread::available_parallelism().map_or(1, usize::from);
             eprintln!(
-                "Generating leanXMSS key (b={}, 2^{} leaves) on GPU ({} via {})...",
-                args.b,
-                args.b,
-                gpu.adapter_name(),
-                gpu.backend_name()
+                "Generating leanXMSS key (b={}, 2^{} leaves) on CPU ({threads} threads)...",
+                args.b, args.b
             );
-            xmss::SecretKey::from_seed_gpu(&gpu, &seed.0, args.b).map_err(|e| e.to_string())
+            xmss::SecretKey::from_seed(&seed.0, args.b).map_err(|e| e.to_string())
         }
-        #[cfg(not(feature = "gpu"))]
-        {
-            drop(seed);
-            Err(
-                "--gpu requires building with --features gpu (e.g. `cargo run --release --features gpu -- xmss keygen ...`)"
-                    .to_owned(),
-            )
-        }
-    } else {
-        let threads = std::thread::available_parallelism().map_or(1, usize::from);
-        eprintln!(
-            "Generating leanXMSS key (b={}, 2^{} leaves) on CPU ({threads} threads)...",
-            args.b, args.b
-        );
-        xmss::SecretKey::from_seed(&seed.0, args.b).map_err(|e| e.to_string())
     }
 }
 
 fn run_xmss_keygen(args: XmssKeygenArgs) -> Result<(), String> {
     #[cfg(not(feature = "gpu"))]
-    if args.gpu {
-        return Err(
-            "--gpu requires building with --features gpu (e.g. `cargo run --release --features gpu -- xmss keygen ...`)"
-                .to_owned(),
-        );
+    if args.mode != ComputeMode::Cpu {
+        let flag = if args.mode == ComputeMode::Hybrid {
+            "--hybrid"
+        } else {
+            "--gpu"
+        };
+        return Err(format!(
+            "{flag} requires building with --features gpu (e.g. `cargo run --release --features gpu -- xmss keygen ...`)"
+        ));
     }
 
     let (seed_path, pk_path, cache_path) = prepare_out_dir(&args.out_dir, args.force)?;
@@ -389,45 +448,72 @@ fn generate_vrf_key(
     args: &VrfKeygenArgs,
     seed: ZeroizingSeed,
 ) -> Result<vrf::SecretKey, String> {
-    if args.gpu {
-        #[cfg(feature = "gpu")]
-        {
-            let gpu = eth_xmss_vrf::GpuKeygen::new().map_err(|e| e.to_string())?;
+    match args.mode {
+        ComputeMode::Gpu | ComputeMode::Hybrid => {
+            #[cfg(feature = "gpu")]
+            {
+                let gpu = eth_xmss_vrf::GpuKeygen::new().map_err(|e| e.to_string())?;
+                if args.mode == ComputeMode::Hybrid {
+                    let cpu_workers = std::thread::available_parallelism()
+                        .map_or(1, usize::from)
+                        .saturating_sub(1)
+                        .max(1);
+                    eprintln!(
+                        "Generating leanVRF key (slots {}..={}) in hybrid CPU+GPU mode ({cpu_workers} CPU workers + {} via {})...",
+                        args.first,
+                        args.last,
+                        gpu.adapter_name(),
+                        gpu.backend_name()
+                    );
+                    vrf::SecretKey::from_seed_hybrid(&gpu, &seed.0, args.first..=args.last)
+                        .map_err(|e| e.to_string())
+                } else {
+                    eprintln!(
+                        "Generating leanVRF key (slots {}..={}) on GPU ({} via {})...",
+                        args.first,
+                        args.last,
+                        gpu.adapter_name(),
+                        gpu.backend_name()
+                    );
+                    vrf::SecretKey::from_seed_gpu(&gpu, &seed.0, args.first..=args.last)
+                        .map_err(|e| e.to_string())
+                }
+            }
+            #[cfg(not(feature = "gpu"))]
+            {
+                let flag = if args.mode == ComputeMode::Hybrid {
+                    "--hybrid"
+                } else {
+                    "--gpu"
+                };
+                drop(seed);
+                Err(format!(
+                    "{flag} requires building with --features gpu (e.g. `cargo run --release --features gpu -- vrf keygen ...`)"
+                ))
+            }
+        }
+        ComputeMode::Cpu => {
+            let threads = std::thread::available_parallelism().map_or(1, usize::from);
             eprintln!(
-                "Generating leanVRF key (slots {}..={}) on GPU ({} via {})...",
-                args.first,
-                args.last,
-                gpu.adapter_name(),
-                gpu.backend_name()
+                "Generating leanVRF key (slots {}..={}) on CPU ({threads} threads)...",
+                args.first, args.last
             );
-            vrf::SecretKey::from_seed_gpu(&gpu, &seed.0, args.first..=args.last)
-                .map_err(|e| e.to_string())
+            vrf::SecretKey::from_seed(&seed.0, args.first..=args.last).map_err(|e| e.to_string())
         }
-        #[cfg(not(feature = "gpu"))]
-        {
-            drop(seed);
-            Err(
-                "--gpu requires building with --features gpu (e.g. `cargo run --release --features gpu -- vrf keygen ...`)"
-                    .to_owned(),
-            )
-        }
-    } else {
-        let threads = std::thread::available_parallelism().map_or(1, usize::from);
-        eprintln!(
-            "Generating leanVRF key (slots {}..={}) on CPU ({threads} threads)...",
-            args.first, args.last
-        );
-        vrf::SecretKey::from_seed(&seed.0, args.first..=args.last).map_err(|e| e.to_string())
     }
 }
 
 fn run_vrf_keygen(args: VrfKeygenArgs) -> Result<(), String> {
     #[cfg(not(feature = "gpu"))]
-    if args.gpu {
-        return Err(
-            "--gpu requires building with --features gpu (e.g. `cargo run --release --features gpu -- vrf keygen ...`)"
-                .to_owned(),
-        );
+    if args.mode != ComputeMode::Cpu {
+        let flag = if args.mode == ComputeMode::Hybrid {
+            "--hybrid"
+        } else {
+            "--gpu"
+        };
+        return Err(format!(
+            "{flag} requires building with --features gpu (e.g. `cargo run --release --features gpu -- vrf keygen ...`)"
+        ));
     }
 
     let (seed_path, pk_path, cache_path) = prepare_out_dir(&args.out_dir, args.force)?;
@@ -571,5 +657,30 @@ mod tests {
         assert_eq!(fs::read(&cache_p).unwrap(), b"orig-cache");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_parses_hybrid_and_rejects_gpu_plus_hybrid() {
+        fn to_iter<'a>(s: &'a [&'a str]) -> impl Iterator<Item = String> + 'a {
+            s.iter().map(|v| (*v).to_owned())
+        }
+
+        let x = parse_xmss_keygen_args(to_iter(&["--out", "/tmp/x", "--b", "12", "--hybrid"]))
+            .unwrap();
+        assert_eq!(x.mode, ComputeMode::Hybrid);
+        assert_eq!(x.b, 12);
+
+        assert!(
+            parse_xmss_keygen_args(to_iter(&["--out", "/tmp/x", "--gpu", "--hybrid"])).is_err()
+        );
+
+        let v = parse_vrf_keygen_args(to_iter(&[
+            "--out", "/tmp/v", "--first", "0", "--last", "1023", "--hybrid",
+        ]))
+        .unwrap();
+        assert_eq!(v.mode, ComputeMode::Hybrid);
+        assert_eq!((v.first, v.last), (0, 1023));
+
+        assert!(parse_vrf_keygen_args(to_iter(&["--out", "/tmp/v", "--gpu", "--hybrid"])).is_err());
     }
 }

@@ -514,6 +514,77 @@ mod proving {
             Ok(Self::cached(*seed, range, level, cache))
         }
 
+        /// Derives a key over `slots` (inclusive) from its 32-byte seed using hybrid CPU+GPU
+        /// execution where CPU SIMD worker threads and the GPU concurrently fill disjoint slices
+        /// of the cached Merkle tree.
+        ///
+        /// Produces the exact same public key and cache bytes as [`Self::from_seed`] and
+        /// [`Self::from_seed_gpu`]. Pass `0..=Slot::MAX` for the full `2^32`-slot tree; smaller
+        /// ranges build a pruned key whose root depends on the range. Never reuse one seed with
+        /// two different slot ranges.
+        ///
+        /// Note: on integrated GPUs that share a power/thermal envelope (TDP) with the CPU,
+        /// running all CPU cores alongside the GPU may throttle GPU clocks; prefer
+        /// [`Self::from_seed_gpu`] if benchmarks show lower throughput on a shared-TDP device.
+        ///
+        /// The caller retains ownership of `seed` and is responsible for zeroizing it when no
+        /// longer needed.
+        ///
+        /// # Errors
+        ///
+        /// Fails with [`Error::InvalidVrfRange`] if `slots` is empty, or [`Error::Gpu`] if GPU
+        /// execution fails.
+        #[cfg(feature = "gpu")]
+        pub fn from_seed_hybrid(
+            gpu: &crate::GpuKeygen,
+            seed: &Seed,
+            slots: RangeInclusive<Slot>,
+        ) -> Result<Self, Error> {
+            let Some(range) = span(&slots) else {
+                return Err(Error::InvalidVrfRange {
+                    first: *slots.start(),
+                    last: *slots.end(),
+                });
+            };
+            let (level, first, last) = layer(&range);
+            if level < SECRET_BATCH_LOG {
+                return Self::from_seed(seed, slots);
+            }
+
+            let end = last + 1;
+            let count = (end - first) as usize;
+
+            let left_partial = (first << level) < range.start;
+            let right_partial = ((last + 1) << level) > range.end;
+            let full_first = first + u64::from(left_partial);
+            let full_end = end - u64::from(right_partial);
+
+            let mut cache = vec![[0u8; VALUE_LEN]; count];
+
+            if left_partial {
+                compute_cached_range(seed, &range, level, first, &mut cache[0..1]);
+            }
+            if right_partial && last > first {
+                compute_cached_range(seed, &range, level, last, &mut cache[count - 1..count]);
+            }
+
+            if full_first < full_end {
+                let full_count = (full_end - full_first) as usize;
+                let fold_steps = level - SECRET_BATCH_LOG;
+                debug_assert!(fold_steps <= 6);
+                let dst_start = (full_first - first) as usize;
+                gpu.compute_vrf_cached_level_hybrid(
+                    seed,
+                    full_first,
+                    fold_steps,
+                    &mut cache[dst_start..dst_start + full_count],
+                    |node_idx, dst| compute_vrf_full_nodes(seed, node_idx, fold_steps, dst),
+                )?;
+            }
+
+            Ok(Self::cached(*seed, range, level, cache))
+        }
+
         /// Rebuilds a key from its 32-byte seed, authentic 40-byte public key (root), and cache
         /// bytes from [`Self::cache_to_bytes`], without hashing the slot range.
         ///
@@ -728,6 +799,58 @@ mod proving {
                 }
                 *dst = batch_roots[0];
             }
+        }
+    }
+
+    /// Computes `out.len()` full (surrogate-free) VRF Merkle nodes at height `10 + fold_steps`
+    /// (`fold_steps <= 6`) starting at `first_node`, using L1-fused SIMD secret batches on the
+    /// stack with zero heap allocations.
+    #[cfg(feature = "gpu")]
+    fn compute_vrf_full_nodes(
+        seed: &Seed,
+        first_node: u64,
+        fold_steps: usize,
+        out: &mut [Value],
+    ) {
+        debug_assert!(fold_steps <= 6);
+        if out.is_empty() {
+            return;
+        }
+        if fold_steps == 0 {
+            vrf_batch_subtrees(seed, first_node, out.len(), SECRET_BATCH_LOG, out);
+            return;
+        }
+        let batches_per_node = 1usize << fold_steps;
+        let max_nodes_per_chunk = (64 / batches_per_node).max(1);
+        let mut cur = [[0u8; VALUE_LEN]; 64];
+        let mut next = [[0u8; VALUE_LEN]; 32];
+
+        let mut done = 0usize;
+        while done < out.len() {
+            let take = (out.len() - done).min(max_nodes_per_chunk);
+            let num_batches = take * batches_per_node;
+            let first_b = (first_node + done as u64) << fold_steps;
+            vrf_batch_subtrees(
+                seed,
+                first_b,
+                num_batches,
+                SECRET_BATCH_LOG,
+                &mut cur[..num_batches],
+            );
+
+            let mut count = num_batches;
+            for step in 0..fold_steps {
+                let parent_count = count / 2;
+                if step + 1 == fold_steps {
+                    debug_assert_eq!(parent_count, take);
+                    vrf_hash_nodes(&cur[..count], &mut out[done..done + take]);
+                } else {
+                    vrf_hash_nodes(&cur[..count], &mut next[..parent_count]);
+                    cur[..parent_count].copy_from_slice(&next[..parent_count]);
+                }
+                count = parent_count;
+            }
+            done += take;
         }
     }
 

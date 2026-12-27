@@ -47,18 +47,24 @@ def test_gpu_keygen_and_interop():
 
     seed = b"\x3a" * exv_gpu.SEED_LEN
 
-    # XMSS keygen + argument validation
-    for log_lifetime in (4, 10):
+    # XMSS keygen + hybrid parity + argument validation
+    for log_lifetime in (4, 10, 12):
         pk, cache = gpu.xmss_keygen(seed, log_lifetime)
         assert isinstance(pk, bytes) and len(pk) == exv_gpu.XMSS_PUBLIC_KEY_LEN
         assert isinstance(cache, bytes) and len(cache) > 0
+        hyb_pk, hyb_cache = gpu.xmss_keygen(seed, log_lifetime, hybrid=True)
+        assert (hyb_pk, hyb_cache) == (pk, cache)
 
+    with pytest.raises(TypeError):
+        gpu.xmss_keygen(seed, 4, True)  # type: ignore[misc]
     with pytest.raises(ValueError, match="seed must be exactly 32 bytes"):
         gpu.xmss_keygen(seed[:-1], 4)
     with pytest.raises(ValueError, match="seed must be exactly 32 bytes"):
         gpu.xmss_keygen(seed + b"\x00", 4)
     with pytest.raises(ValueError):
         gpu.xmss_keygen(seed, 33)
+    with pytest.raises(ValueError):
+        gpu.xmss_keygen(seed, 33, hybrid=True)
     with pytest.raises(OverflowError):
         gpu.xmss_keygen(seed, -1)
     with pytest.raises(OverflowError):
@@ -76,6 +82,11 @@ def test_gpu_keygen_and_interop():
         pk, cache = gpu.vrf_keygen(seed, first, last)
         assert isinstance(pk, bytes) and len(pk) == exv_gpu.VRF_PUBLIC_KEY_LEN
         assert isinstance(cache, bytes) and len(cache) > 0
+        hyb_pk, hyb_cache = gpu.vrf_keygen(seed, first, last, hybrid=True)
+        assert (hyb_pk, hyb_cache) == (pk, cache)
+
+    with pytest.raises(TypeError):
+        gpu.vrf_keygen(seed, 0, 10, True)  # type: ignore[misc]
 
     # Concurrent XMSS + VRF calls sharing one GpuKeygen instance
     seed2 = b"\x5c" * exv_gpu.SEED_LEN
@@ -93,6 +104,8 @@ def test_gpu_keygen_and_interop():
         gpu.vrf_keygen(seed + b"\x00", 0, 10)
     with pytest.raises(ValueError):
         gpu.vrf_keygen(seed, 10, 5)
+    with pytest.raises(ValueError):
+        gpu.vrf_keygen(seed, 10, 5, hybrid=True)
     with pytest.raises(OverflowError):
         gpu.vrf_keygen(seed, -1, 10)
     with pytest.raises(OverflowError):
@@ -103,29 +116,33 @@ def test_gpu_keygen_and_interop():
     except ImportError:
         return
 
-    # Cross-package XMSS interop
+    # Cross-package XMSS interop (GPU + hybrid)
     message = b"\x42" * exv.XMSS_MESSAGE_LEN
-    for log_lifetime in (4, 10):
+    for log_lifetime in (4, 10, 12):
         pk, cache = gpu.xmss_keygen(seed, log_lifetime)
+        hyb_pk, hyb_cache = gpu.xmss_keygen(seed, log_lifetime, hybrid=True)
         cpu_sk = exv.XmssSecretKey.from_seed(seed, log_lifetime)
         assert pk == cpu_sk.public_key
         assert cache == cpu_sk.cache_to_bytes()
+        assert (hyb_pk, hyb_cache) == (pk, cache)
 
-        loaded = exv.XmssSecretKey.from_cache_bytes(seed, pk, cache)
+        loaded = exv.XmssSecretKey.from_cache_bytes(seed, hyb_pk, hyb_cache)
         assert loaded.public_key == pk
         assert loaded.cache_to_bytes() == cache
         for leaf_index in (0, (1 << log_lifetime) - 1):
             sig = loaded.sign(message, leaf_index)
             assert exv.xmss_verify(pk, message, sig) is True
 
-    # Cross-package VRF interop
+    # Cross-package VRF interop (GPU + hybrid)
     for first, last in vrf_ranges:
         pk, cache = gpu.vrf_keygen(seed, first, last)
+        hyb_pk, hyb_cache = gpu.vrf_keygen(seed, first, last, hybrid=True)
         cpu_sk = exv.VrfSecretKey.from_seed(seed, first, last)
         assert pk == cpu_sk.public_key
         assert cache == cpu_sk.cache_to_bytes()
+        assert (hyb_pk, hyb_cache) == (pk, cache)
 
-        loaded = exv.VrfSecretKey.from_cache_bytes(seed, pk, cache)
+        loaded = exv.VrfSecretKey.from_cache_bytes(seed, hyb_pk, hyb_cache)
         assert loaded.public_key == pk
         assert loaded.cache_to_bytes() == cache
         mid = first + (last - first) // 2

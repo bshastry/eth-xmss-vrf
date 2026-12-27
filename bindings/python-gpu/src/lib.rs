@@ -90,21 +90,28 @@ impl PyGpuKeygen {
         self.inner.backend_name()
     }
 
-    /// Generates a leanXMSS public key and tree cache on the GPU for `[0, 2^log_lifetime - 1]`.
+    /// Generates a leanXMSS public key and tree cache on the GPU (or hybrid CPU+GPU when
+    /// `hybrid=True`) for `[0, 2^log_lifetime - 1]`.
     ///
     /// Returns `(public_key, cache)` bytes suitable for `eth_xmss_vrf.XmssSecretKey.from_cache_bytes`.
     /// Never reuse one seed with two lifetimes. Fails with `ValueError` if `seed` is not 32 bytes
     /// or `log_lifetime > 32`.
+    #[pyo3(signature = (seed, log_lifetime, *, hybrid = false))]
     fn xmss_keygen<'py>(
         &self,
         py: Python<'py>,
         seed: &[u8],
         log_lifetime: u32,
+        hybrid: bool,
     ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
         let seed = ZeroizingSeed(fixed::<SEED_LEN>(seed, "seed")?);
         let gpu = Arc::clone(&self.inner);
         let (pk, cache) = native(py, move || {
-            let sk = xmss::SecretKey::from_seed_gpu(&gpu, &seed.0, log_lifetime)?;
+            let sk = if hybrid {
+                xmss::SecretKey::from_seed_hybrid(&gpu, &seed.0, log_lifetime)?
+            } else {
+                xmss::SecretKey::from_seed_gpu(&gpu, &seed.0, log_lifetime)?
+            };
             let pk = sk.public_key().to_bytes();
             let cache = sk.cache_to_bytes();
             drop(sk);
@@ -114,22 +121,29 @@ impl PyGpuKeygen {
         Ok((PyBytes::new(py, &pk), PyBytes::new(py, &cache)))
     }
 
-    /// Generates a leanVRF public key and tree cache on the GPU for inclusive slots `[first, last]`.
+    /// Generates a leanVRF public key and tree cache on the GPU (or hybrid CPU+GPU when
+    /// `hybrid=True`) for inclusive slots `[first, last]`.
     ///
     /// Pass `0, 2**32 - 1` for the full tree. Returns `(public_key, cache)` bytes suitable for
     /// `eth_xmss_vrf.VrfSecretKey.from_cache_bytes`. Never reuse one seed with two slot ranges.
     /// Fails with `ValueError` if `seed` is not 32 bytes or `first > last`.
+    #[pyo3(signature = (seed, first, last, *, hybrid = false))]
     fn vrf_keygen<'py>(
         &self,
         py: Python<'py>,
         seed: &[u8],
         first: vrf::Slot,
         last: vrf::Slot,
+        hybrid: bool,
     ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
         let seed = ZeroizingSeed(fixed::<SEED_LEN>(seed, "seed")?);
         let gpu = Arc::clone(&self.inner);
         let (pk, cache) = native(py, move || {
-            let sk = vrf::SecretKey::from_seed_gpu(&gpu, &seed.0, first..=last)?;
+            let sk = if hybrid {
+                vrf::SecretKey::from_seed_hybrid(&gpu, &seed.0, first..=last)?
+            } else {
+                vrf::SecretKey::from_seed_gpu(&gpu, &seed.0, first..=last)?
+            };
             let pk = sk.public_key().to_bytes();
             let cache = sk.cache_to_bytes();
             drop(sk);
