@@ -17,7 +17,8 @@ Building from source on Linux requires `clang` and Rust's `llvm-tools` component
 ## Installing prebuilt packages
 
 All language bindings ship prebuilt native binaries for Linux (`x86_64`, `aarch64`), macOS
-(`arm64`, `x86_64`), and Windows (`x86_64`) with no Rust toolchain required at install time:
+(`arm64`, `x86_64`), and Windows (`x86_64`; Python also ships Windows `arm64`) with no Rust
+toolchain required at install time:
 
 | Ecosystem | Distribution | Docs |
 | --- | --- | --- |
