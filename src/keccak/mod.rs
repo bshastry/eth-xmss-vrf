@@ -9,6 +9,11 @@
 mod scalar;
 #[cfg(feature = "std")]
 mod simd;
+#[cfg(all(feature = "std", target_arch = "x86_64"))]
+#[allow(unsafe_code, clippy::incompatible_msrv)]
+// AVX-512 intrinsics require Rust 1.89+, matching the `std` dependency `keccak 0.2.4`;
+// `no_std` builds remain 100% safe and compatible with MSRV 1.88.
+mod x86_simd;
 
 /// Full Keccak-256 digest length in bytes.
 pub(crate) const OUT_LEN: usize = 32;
@@ -19,5 +24,10 @@ pub(crate) const RATE: usize = 136;
 
 #[cfg(not(feature = "std"))]
 pub(crate) use scalar::{hash, hash_parts, shake256};
+#[cfg(all(feature = "std", test))]
+pub(crate) use simd::hash_many;
 #[cfg(feature = "std")]
-pub(crate) use simd::{hash, hash_many, hash_parts, shake256, shake256_many, wipe};
+pub(crate) use simd::{
+    hash, hash_parts, shake256, shake256_many, vrf_batch_subtrees, vrf_hash_leaves, vrf_hash_nodes,
+    vrf_secret_batch_single, wipe, wots_leaves_fused, wots_open_batched, xmss_grind_randomizer, xmss_merkle_nodes,
+};
