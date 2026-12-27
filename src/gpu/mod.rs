@@ -12,18 +12,18 @@ use zeroize::Zeroizing;
 use crate::vrf::VALUE_LEN as VRF_VALUE_LEN;
 use crate::{Error, Seed};
 
-/// Maximum XMSS level-10 subtrees dispatched in one GPU submission (`256 * 1,024 = 2^18`
-/// leaves, ~67M Keccak permutations). Kept bounded so each submission finishes well below OS
-/// display-GPU 2 s TDR watchdogs even on integrated GPUs.
-const MAX_XMSS_BATCH_NODES: u32 = 256;
+/// Maximum XMSS level-10 subtrees dispatched in one GPU submission (`2,048 * 1,024 = 2^21`
+/// leaves, `8,192` level-8 workgroups, ~558M Keccak permutations). Kept bounded so each
+/// submission finishes well below OS display-GPU 2 s TDR watchdogs.
+const MAX_XMSS_BATCH_NODES: u32 = 2048;
 
 /// Maximum VRF level-10 subtrees (secret batches) dispatched in one GPU submission
-/// (`16,384 * 1,024 = 2^24` slots, ~38.5M Keccak permutations = 256 level-16 cached nodes).
+/// (`262,144 * 1,024 = 2^28` slots, ~616M Keccak permutations = 4,096 level-16 cached nodes).
 /// Kept well below the 65,535 workgroup limit and short enough to avoid OS GPU watchdog timeouts.
-const MAX_VRF_BATCH_SUBTREES: u32 = 16_384;
+const MAX_VRF_BATCH_SUBTREES: u32 = 262_144;
 
-/// Threads per VRF compute workgroup (each computes one level-10 subtree = 1,024 slots).
-const VRF_WORKGROUP_SIZE: u32 = 64;
+/// Level-10 subtrees (1,024-slot batches) computed per VRF workgroup (`128` threads x 1 subtree).
+const VRF_SUBTREES_PER_WG: u32 = 128;
 
 /// Size in bytes of the XMSS `Params` uniform buffer (`16 * u32`).
 const XMSS_PARAMS_BYTES: usize = 16 * 4;
@@ -68,7 +68,9 @@ pub struct GpuKeygen {
     device: wgpu::Device,
     queue: wgpu::Queue,
     bind_group_layout: wgpu::BindGroupLayout,
+    xmss_level8_bgl: wgpu::BindGroupLayout,
     xmss_pipeline: wgpu::ComputePipeline,
+    xmss_fold_pipeline: wgpu::ComputePipeline,
     vrf_pipeline: wgpu::ComputePipeline,
     device_error: Arc<Mutex<Option<String>>>,
 }
@@ -142,9 +144,29 @@ impl GpuKeygen {
             ],
         });
 
+        let xmss_level8_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("eth-xmss-level8-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("eth-xmss-vrf-keygen-layout"),
             bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+
+        let xmss_fold_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("eth-xmss-fold-layout"),
+            bind_group_layouts: &[Some(&bind_group_layout), Some(&xmss_level8_bgl)],
             immediate_size: 0,
         });
 
@@ -157,6 +179,18 @@ impl GpuKeygen {
             layout: Some(&pipeline_layout),
             module: &xmss_shader,
             entry_point: Some("main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        let xmss_fold_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("eth-xmss-fold-shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("xmss_fold.wgsl").into()),
+        });
+        let xmss_fold_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("eth-xmss-fold-pipeline"),
+            layout: Some(&xmss_fold_layout),
+            module: &xmss_fold_shader,
+            entry_point: Some("fold_level8_to_10"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
@@ -180,7 +214,9 @@ impl GpuKeygen {
             device,
             queue,
             bind_group_layout,
+            xmss_level8_bgl,
             xmss_pipeline,
+            xmss_fold_pipeline,
             vrf_pipeline,
             device_error,
         };
@@ -221,62 +257,107 @@ impl GpuKeygen {
         self.check_device_error()?;
         let batch_cap = count.min(MAX_XMSS_BATCH_NODES as usize);
         let out_buf_bytes = (batch_cap * N) as u64;
+        // 4 level-8 nodes per level-10 node, each stored bit-interleaved as 6 u32s (24 B).
+        let level8_buf_bytes = (batch_cap * 4 * 24) as u64;
 
-        let params_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("eth-xmss-params"),
-            size: XMSS_PARAMS_BYTES as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let storage_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("eth-xmss-level10"),
-            size: out_buf_bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-
-        let readback_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("eth-xmss-readback"),
-            size: out_buf_bytes,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("eth-xmss-keygen-bg"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
+        let make_slot = |idx: usize| {
+            let params_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(if idx == 0 { "eth-xmss-params-0" } else { "eth-xmss-params-1" }),
+                size: XMSS_PARAMS_BYTES as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let level8_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(if idx == 0 { "eth-xmss-level8-0" } else { "eth-xmss-level8-1" }),
+                size: level8_buf_bytes,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            let storage_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(if idx == 0 { "eth-xmss-level10-0" } else { "eth-xmss-level10-1" }),
+                size: out_buf_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let readback_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(if idx == 0 { "eth-xmss-readback-0" } else { "eth-xmss-readback-1" }),
+                size: out_buf_bytes,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let pass1_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(if idx == 0 { "eth-xmss-pass1-bg-0" } else { "eth-xmss-pass1-bg-1" }),
+                layout: &self.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: level8_buf.as_entire_binding(),
+                    },
+                ],
+            });
+            let pass2_bg0 = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(if idx == 0 { "eth-xmss-pass2-bg0-0" } else { "eth-xmss-pass2-bg0-1" }),
+                layout: &self.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: storage_buf.as_entire_binding(),
+                    },
+                ],
+            });
+            let pass2_bg1 = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(if idx == 0 { "eth-xmss-pass2-bg1-0" } else { "eth-xmss-pass2-bg1-1" }),
+                layout: &self.xmss_level8_bgl,
+                entries: &[wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: params_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: storage_buf.as_entire_binding(),
-                },
-            ],
-        });
+                    resource: level8_buf.as_entire_binding(),
+                }],
+            });
+            (params_buf, storage_buf, readback_buf, pass1_bg, pass2_bg0, pass2_bg1)
+        };
 
-        let _wipe = GpuBufWipe {
+        let slots = [make_slot(0), make_slot(1)];
+        let _wipe0 = GpuBufWipe {
             device: &self.device,
             queue: &self.queue,
-            buf: &params_buf,
+            buf: &slots[0].0,
             len: XMSS_PARAMS_BYTES,
             device_error: &self.device_error,
         };
+        let _wipe1 = GpuBufWipe {
+            device: &self.device,
+            queue: &self.queue,
+            buf: &slots[1].0,
+            len: XMSS_PARAMS_BYTES,
+            device_error: &self.device_error,
+        };
+
         let mut params_bytes = Zeroizing::new([0u8; XMSS_PARAMS_BYTES]);
         params_bytes[0..20].copy_from_slice(pp);
         params_bytes[32..64].copy_from_slice(seed);
 
         let mut cached = Vec::with_capacity(count);
+        let mut pending: Option<(usize, u64, Option<wgpu::SubmissionIndex>)> = None;
         let mut base = 0usize;
+        let mut slot_idx = 0usize;
+
         while base < count {
             let batch = (count - base).min(batch_cap);
             let batch_u32 = batch as u32;
             params_bytes[20..24].copy_from_slice(&(base as u32).to_le_bytes());
             params_bytes[24..28].copy_from_slice(&batch_u32.to_le_bytes());
-            self.queue.write_buffer(&params_buf, 0, &*params_bytes);
+
+            let (params_buf, storage_buf, readback_buf, pass1_bg, pass2_bg0, pass2_bg1) =
+                &slots[slot_idx];
+            self.queue.write_buffer(params_buf, 0, &*params_bytes);
 
             let copy_bytes = (batch * N) as u64;
             let mut encoder = self
@@ -286,18 +367,39 @@ impl GpuKeygen {
                 });
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("eth-xmss-keygen-pass"),
+                    label: Some("eth-xmss-level8-pass"),
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(&self.xmss_pipeline);
-                pass.set_bind_group(0, &bind_group, &[]);
-                pass.dispatch_workgroups(batch_u32, 1, 1);
+                pass.set_bind_group(0, pass1_bg, &[]);
+                pass.dispatch_workgroups(batch_u32 << 2, 1, 1);
             }
-            encoder.copy_buffer_to_buffer(&storage_buf, 0, &readback_buf, 0, copy_bytes);
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("eth-xmss-fold-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.xmss_fold_pipeline);
+                pass.set_bind_group(0, pass2_bg0, &[]);
+                pass.set_bind_group(1, pass2_bg1, &[]);
+                pass.dispatch_workgroups(batch_u32.div_ceil(64), 1, 1);
+            }
+            encoder.copy_buffer_to_buffer(storage_buf, 0, readback_buf, 0, copy_bytes);
             let submission = self.queue.submit(Some(encoder.finish()));
 
-            self.readback_chunks(&readback_buf, copy_bytes, submission, &mut cached)?;
+            // Overlap this batch's GPU execution with readback of the previous batch.
+            if let Some((prev_slot, prev_bytes, prev_sub)) =
+                pending.replace((slot_idx, copy_bytes, submission))
+            {
+                self.readback_chunks(&slots[prev_slot].2, prev_bytes, prev_sub, &mut cached)?;
+            }
+
             base += batch;
+            slot_idx ^= 1;
+        }
+
+        if let Some((prev_slot, prev_bytes, prev_sub)) = pending {
+            self.readback_chunks(&slots[prev_slot].2, prev_bytes, prev_sub, &mut cached)?;
         }
 
         Ok(cached)
@@ -320,57 +422,69 @@ impl GpuKeygen {
         let max_nodes_per_batch = (MAX_VRF_BATCH_SUBTREES as usize) >> fold_steps;
         let batch_cap = count.min(max_nodes_per_batch);
         let out_buf_bytes = (batch_cap * VRF_VALUE_LEN) as u64;
-        let nodes_per_wg = VRF_WORKGROUP_SIZE >> fold_steps;
+        let nodes_per_wg = VRF_SUBTREES_PER_WG >> fold_steps;
 
-        let params_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("eth-vrf-params"),
-            size: VRF_PARAMS_BYTES as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let make_slot = |idx: usize| {
+            let params_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(if idx == 0 { "eth-vrf-params-0" } else { "eth-vrf-params-1" }),
+                size: VRF_PARAMS_BYTES as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let storage_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(if idx == 0 { "eth-vrf-cached-0" } else { "eth-vrf-cached-1" }),
+                size: out_buf_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let readback_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(if idx == 0 { "eth-vrf-readback-0" } else { "eth-vrf-readback-1" }),
+                size: out_buf_bytes,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(if idx == 0 { "eth-vrf-keygen-bg-0" } else { "eth-vrf-keygen-bg-1" }),
+                layout: &self.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: storage_buf.as_entire_binding(),
+                    },
+                ],
+            });
+            (params_buf, storage_buf, readback_buf, bind_group)
+        };
 
-        let storage_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("eth-vrf-cached"),
-            size: out_buf_bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-
-        let readback_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("eth-vrf-readback"),
-            size: out_buf_bytes,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("eth-vrf-keygen-bg"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: params_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: storage_buf.as_entire_binding(),
-                },
-            ],
-        });
-
-        let _wipe = GpuBufWipe {
+        let slots = [make_slot(0), make_slot(1)];
+        let _wipe0 = GpuBufWipe {
             device: &self.device,
             queue: &self.queue,
-            buf: &params_buf,
+            buf: &slots[0].0,
             len: VRF_PARAMS_BYTES,
             device_error: &self.device_error,
         };
+        let _wipe1 = GpuBufWipe {
+            device: &self.device,
+            queue: &self.queue,
+            buf: &slots[1].0,
+            len: VRF_PARAMS_BYTES,
+            device_error: &self.device_error,
+        };
+
         let mut params_bytes = Zeroizing::new([0u8; VRF_PARAMS_BYTES]);
         params_bytes[0..32].copy_from_slice(seed);
         params_bytes[40..44].copy_from_slice(&(fold_steps as u32).to_le_bytes());
 
         let mut cached = Vec::with_capacity(count);
+        let mut pending: Option<(usize, u64, Option<wgpu::SubmissionIndex>)> = None;
         let mut offset = 0usize;
+        let mut slot_idx = 0usize;
+
         while offset < count {
             let batch_nodes = (count - offset).min(batch_cap);
             let base_batch = ((first_node + offset as u64) << fold_steps) as u32;
@@ -379,7 +493,9 @@ impl GpuKeygen {
 
             params_bytes[32..36].copy_from_slice(&base_batch.to_le_bytes());
             params_bytes[36..40].copy_from_slice(&out_count.to_le_bytes());
-            self.queue.write_buffer(&params_buf, 0, &*params_bytes);
+
+            let (params_buf, storage_buf, readback_buf, bind_group) = &slots[slot_idx];
+            self.queue.write_buffer(params_buf, 0, &*params_bytes);
 
             let copy_bytes = (batch_nodes * VRF_VALUE_LEN) as u64;
             let mut encoder = self
@@ -393,14 +509,23 @@ impl GpuKeygen {
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(&self.vrf_pipeline);
-                pass.set_bind_group(0, &bind_group, &[]);
+                pass.set_bind_group(0, bind_group, &[]);
                 pass.dispatch_workgroups(workgroups, 1, 1);
             }
-            encoder.copy_buffer_to_buffer(&storage_buf, 0, &readback_buf, 0, copy_bytes);
+            encoder.copy_buffer_to_buffer(storage_buf, 0, readback_buf, 0, copy_bytes);
             let submission = self.queue.submit(Some(encoder.finish()));
 
-            self.readback_chunks(&readback_buf, copy_bytes, submission, &mut cached)?;
+            // Overlap this batch's GPU execution with readback of the previous batch.
+            if let Some((prev_slot, prev_bytes, prev_sub)) = pending.replace((slot_idx, copy_bytes, submission)) {
+                self.readback_chunks(&slots[prev_slot].2, prev_bytes, prev_sub, &mut cached)?;
+            }
+
             offset += batch_nodes;
+            slot_idx ^= 1;
+        }
+
+        if let Some((prev_slot, prev_bytes, prev_sub)) = pending {
+            self.readback_chunks(&slots[prev_slot].2, prev_bytes, prev_sub, &mut cached)?;
         }
 
         Ok(cached)

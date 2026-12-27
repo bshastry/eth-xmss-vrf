@@ -16,7 +16,7 @@ fn main() {
     // Warmup
     black_box(xmss::SecretKey::from_seed_gpu(&gpu, &seed, 12).unwrap());
 
-    for b in [12u32, 14, 16, 18, 20, 22, 24] {
+    for b in [12u32, 14, 16, 18, 20, 22, 24, 27] {
         let iters = match b {
             12 | 14 => 5,
             16 | 18 => 3,
@@ -33,12 +33,14 @@ fn main() {
         let mean_s = total / iters as f64;
         let leaves = (1u64 << b) as f64;
         let leaves_per_s = leaves / mean_s;
+        let gperms_s = leaves_per_s * 266.0 / 1e9;
         let est_b30_s = mean_s * ((1u64 << 30) as f64 / leaves);
         let est_b32_s = mean_s * ((1u64 << 32) as f64 / leaves);
         println!(
-            "  xmss keygen GPU b={b:<2} (2^{b:<2} leaves)  {:8.3} ms  ({:10.0} leaves/s)  est b=30: {:5.1} s  est b=32: {:5.1} s",
+            "  xmss keygen GPU b={b:<2} (2^{b:<2} leaves)  {:8.3} ms  ({:10.0} leaves/s, {:5.2} Gperms/s)  est b=30: {:5.1} s  est b=32: {:5.1} s",
             mean_s * 1e3,
             leaves_per_s,
+            gperms_s,
             est_b30_s,
             est_b32_s
         );
@@ -65,11 +67,13 @@ fn main() {
         let mean_s = total / iters as f64;
         let slots = (1u64 << bits) as f64;
         let slots_per_s = slots / mean_s;
+        let gperms_s = slots_per_s * (2350.0 / 1024.0) / 1e9;
         let est_full_s = mean_s * ((1u64 << 32) as f64 / slots);
         println!(
-            "  vrf  keygen GPU 2^{bits:<2} slots          {:8.3} ms  ({:12.0} slots/s)  est 2^32: {:5.2} s",
+            "  vrf  keygen GPU 2^{bits:<2} slots          {:8.3} ms  ({:12.0} slots/s, {:5.2} Gperms/s)  est 2^32: {:5.2} s",
             mean_s * 1e3,
             slots_per_s,
+            gperms_s,
             est_full_s
         );
     }
