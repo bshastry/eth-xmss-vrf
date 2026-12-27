@@ -22,6 +22,7 @@ All language bindings ship prebuilt native binaries for Linux (`x86_64`, `aarch6
 | Ecosystem | Distribution | Docs |
 | --- | --- | --- |
 | Python (3.11+) | PyPI (`eth-xmss-vrf`, `abi3` wheels) | [bindings/python/README.md](python/README.md) |
+| Python GPU (3.11+) | PyPI (`eth-xmss-vrf-gpu`, optional `wgpu` keygen) | [bindings/python-gpu/README.md](python-gpu/README.md) |
 | Node.js (18.17+) | npm (`@kevaundray/eth-xmss-vrf`, platform `optionalDependencies`) | [bindings/node/README.md](node/README.md) |
 | Go (1.24+, cgo) | GitHub Pages static GOPROXY (`ethereum.github.io/eth-xmss-vrf/go`) | [bindings/go/README.md](go/README.md) |
 | Java (25, FFM) | GitHub Pages static Maven repo (`org.ethereum:eth-xmss-vrf`) & fat JAR | [bindings/java/README.md](java/README.md) |
@@ -34,6 +35,7 @@ All language bindings ship prebuilt native binaries for Linux (`x86_64`, `aarch6
 | --- | --- |
 | Proved asm (`proved`) & [C native (`eth-xmss-vrf-native`)](native/README.md) | `(cd bindings && cargo test --release --workspace)` |
 | [Python (`eth-xmss-vrf`)](python/README.md) | `(cd bindings/python && uv run --extra dev pytest tests/)` |
+| [Python GPU (`eth-xmss-vrf-gpu`)](python-gpu/README.md) | `(cd bindings/python-gpu && uv run --extra dev pytest tests/)` |
 | [Node.js (`@kevaundray/eth-xmss-vrf`)](node/README.md) | `(cd bindings/node && npm install && npm run build && npm test)` |
 | [Go (`ethxmssvrf`)](go/README.md) | stage static lib, then `(cd bindings/go && CGO_LDFLAGS=-Wl,--no-relax go test -v ./...)` |
 | [Java (`org.ethereum.ethxmssvrf`)](java/README.md) | `gradle -p bindings/java test` |
