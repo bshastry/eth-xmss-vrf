@@ -30,7 +30,7 @@ cli = ["std", "dep:getrandom"]
 gpu = ["std", "dep:wgpu", "dep:pollster"]
 
 [lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
 
 [lints.clippy]
 needless_range_loop = "allow"

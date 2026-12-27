@@ -304,19 +304,23 @@ pub use proving::SecretKey;
 #[cfg(feature = "std")]
 mod proving {
     use core::ops::{Range, RangeInclusive};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::{
-        LEAF_INPUT_LEN, NODE_INPUT_LEN, Proof, PublicKey, SECRET_INPUT_LEN, Seed, Slot, TREE_DEPTH,
-        VALUE_LEN, VRF_LEAF_DOMAIN, VRF_SECRET_DOMAIN, VRF_SURROGATE_DOMAIN, Value, shake40,
+        Proof, PublicKey, SECRET_INPUT_LEN, Seed, Slot, TREE_DEPTH, VALUE_LEN, VRF_SECRET_DOMAIN,
+        VRF_SURROGATE_DOMAIN, Value, shake40,
     };
     use crate::Error;
-    use crate::keccak::{shake256_many, wipe};
+    use crate::keccak::{
+        shake256_many, vrf_batch_subtrees, vrf_hash_leaves, vrf_hash_nodes,
+        vrf_secret_batch_single, wipe,
+    };
 
     /// Height of the subtree one secret batch covers: `2^SECRET_BATCH_LOG` = 1,024 secrets.
     const SECRET_BATCH_LOG: usize = 10;
 
-    /// `2^CHUNK_LOG` is the least number of slots hashed together per work unit.
-    const CHUNK_LOG: usize = 16;
+    /// Number of consecutive 1,024-slot secret batches processed per parallel work unit.
+    const BATCHES_PER_UNIT: usize = 8;
 
     /// A leanVRF secret key holding its 32-byte seed, inclusive slot range, and cached upper tree.
     ///
@@ -373,43 +377,66 @@ mod proving {
             let (level, first, last) = layer(&range);
             let end = last + 1;
             let count = (end - first) as usize;
-            // A chunk of cached nodes at a time, so batched SHAKE256 fills SIMD lanes.
-            let chunk = (1usize << CHUNK_LOG >> level).max(1);
-            let num_chunks = count.div_ceil(chunk);
-            let threads = std::thread::available_parallelism()
-                .map_or(1, usize::from)
-                .min(num_chunks);
+
+            // Keep every work unit a full 8-batch SIMD group when possible so 8-way AVX-512 lanes
+            // stay 100% utilized without wasted lanes.
+            let avail = std::thread::available_parallelism().map_or(1, usize::from);
+            let nodes_per_batch = 1usize << SECRET_BATCH_LOG.saturating_sub(level);
+            let unit_nodes = if level <= SECRET_BATCH_LOG {
+                (BATCHES_PER_UNIT * nodes_per_batch).min(count).max(1)
+            } else {
+                1
+            };
+            let num_units = count.div_ceil(unit_nodes);
+            let threads = avail.min(num_units);
 
             let mut cache = vec![[0u8; VALUE_LEN]; count];
             if threads <= 1 {
-                for (c, dst) in cache.chunks_mut(chunk).enumerate() {
-                    let j = first + (c * chunk) as u64;
-                    let below = j << level..(j + dst.len() as u64) << level;
-                    let (mut secs, mut levels) = subtrees(seed, &range, below, level);
-                    wipe(&mut secs);
-                    dst.copy_from_slice(levels.pop().expect("a subtree has a top level").as_slice());
-                }
+                compute_cached_range(seed, &range, level, first, &mut cache);
             } else {
-                let chunks_per_thread = num_chunks.div_ceil(threads);
-                let nodes_per_thread = chunks_per_thread * chunk;
+                let next = AtomicUsize::new(0);
                 let range_ref = &range;
-                std::thread::scope(|scope| {
-                    for (t, slice) in cache.chunks_mut(nodes_per_thread).enumerate() {
-                        let base_j = first + (t * nodes_per_thread) as u64;
-                        scope.spawn(move || {
-                            for (c, dst) in slice.chunks_mut(chunk).enumerate() {
-                                let j = base_j + (c * chunk) as u64;
-                                let below = j << level..(j + dst.len() as u64) << level;
-                                let (mut secs, mut levels) =
-                                    subtrees(seed, range_ref, below, level);
-                                wipe(&mut secs);
-                                dst.copy_from_slice(
-                                    levels.pop().expect("a subtree has a top level").as_slice(),
+                let partial = std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(threads);
+                    for _ in 0..threads {
+                        let next_ref = &next;
+                        handles.push(scope.spawn(move || {
+                            let est_units = num_units / threads + 4;
+                            let mut spans = Vec::with_capacity(est_units);
+                            let mut vals = Vec::with_capacity(est_units * unit_nodes);
+                            loop {
+                                let u = next_ref.fetch_add(1, Ordering::Relaxed);
+                                if u >= num_units {
+                                    break;
+                                }
+                                let off = u * unit_nodes;
+                                let len = (count - off).min(unit_nodes);
+                                let start = vals.len();
+                                vals.resize(start + len, [0u8; VALUE_LEN]);
+                                compute_cached_range(
+                                    seed,
+                                    range_ref,
+                                    level,
+                                    first + off as u64,
+                                    &mut vals[start..start + len],
                                 );
+                                spans.push((off, len));
                             }
-                        });
+                            (spans, vals)
+                        }));
                     }
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("vrf keygen worker panicked"))
+                        .collect::<Vec<_>>()
                 });
+                for (spans, vals) in partial {
+                    let mut cursor = 0;
+                    for (off, len) in spans {
+                        cache[off..off + len].copy_from_slice(&vals[cursor..cursor + len]);
+                        cursor += len;
+                    }
+                }
             }
 
             Ok(Self::cached(*seed, range, level, cache))
@@ -573,16 +600,13 @@ mod proving {
             }
             let (slot_u64, level) = (u64::from(slot), self.level);
             let below = (slot_u64 >> level) << level..((slot_u64 >> level) + 1) << level;
-            let (mut secs, levels) = subtrees(&self.seed, &self.slots, below.clone(), level);
-            let secret = secs[(slot_u64 - below.start) as usize];
-            wipe(&mut secs);
+            let (secret, lower_path) = prove_subtree(&self.seed, &self.slots, below, level, slot_u64);
             let mut path = [[0u8; VALUE_LEN]; TREE_DEPTH];
             for z in 0..TREE_DEPTH {
-                let sibling = (slot_u64 >> z) ^ 1;
                 path[z] = if z < level {
-                    levels[z][(sibling - (below.start >> z)) as usize]
+                    lower_path[z]
                 } else {
-                    self.node(z, sibling)
+                    self.node(z, (slot_u64 >> z) ^ 1)
                 };
             }
             Ok(Proof { secret, path })
@@ -596,16 +620,17 @@ mod proving {
                 upper: vec![cache],
             };
             for z in level + 1..=TREE_DEPTH {
-                let pairs: Vec<[u8; NODE_INPUT_LEN]> = (key.slots.start >> z
-                    ..=(key.slots.end - 1) >> z)
-                    .map(|j| {
-                        concat::<NODE_INPUT_LEN>(&[
-                            &key.node(z - 1, 2 * j),
-                            &key.node(z - 1, 2 * j + 1),
-                        ])
-                    })
-                    .collect();
-                key.upper.push(shake40_each(&pairs));
+                let start = key.slots.start >> z;
+                let end = (key.slots.end - 1) >> z;
+                let count = (end - start + 1) as usize;
+                let mut children = Vec::with_capacity(count * 2);
+                for j in start..=end {
+                    children.push(key.node(z - 1, 2 * j));
+                    children.push(key.node(z - 1, 2 * j + 1));
+                }
+                let mut parents = vec![[0u8; VALUE_LEN]; count];
+                vrf_hash_nodes(&children, &mut parents);
+                key.upper.push(parents);
             }
             key
         }
@@ -618,6 +643,187 @@ mod proving {
         }
     }
 
+    /// Computes cached nodes `first_node..first_node + out.len()` at height `level`, using the
+    /// L1-fused streaming batch kernel for all full in-range 1,024-slot secret batches.
+    fn compute_cached_range(
+        seed: &Seed,
+        range: &Range<u64>,
+        level: usize,
+        first_node: u64,
+        out: &mut [Value],
+    ) {
+        if level <= SECRET_BATCH_LOG {
+            let nodes_per_batch = 1usize << (SECRET_BATCH_LOG - level);
+            let below_start = first_node << level;
+            let below_end = (first_node + out.len() as u64) << level;
+            // Fast path: aligned to whole 1,024-slot batches and completely inside `range`.
+            if (below_start & ((1 << SECRET_BATCH_LOG) - 1)) == 0
+                && (below_end & ((1 << SECRET_BATCH_LOG) - 1)) == 0
+                && below_start >= range.start
+                && below_end <= range.end
+            {
+                let first_batch = below_start >> SECRET_BATCH_LOG;
+                let num_batches = ((below_end - below_start) >> SECRET_BATCH_LOG) as usize;
+                debug_assert_eq!(out.len(), num_batches * nodes_per_batch);
+                vrf_batch_subtrees(seed, first_batch, num_batches, level, out);
+                return;
+            }
+            // Split into prefix/middle(full batches)/suffix so interior batches still use fused path.
+            let first_full_batch = (below_start.max(range.start) + ((1 << SECRET_BATCH_LOG) - 1))
+                >> SECRET_BATCH_LOG;
+            let end_full_batch = below_end.min(range.end) >> SECRET_BATCH_LOG;
+            if first_full_batch < end_full_batch {
+                let mid_start_node = first_full_batch << (SECRET_BATCH_LOG - level);
+                let mid_end_node = end_full_batch << (SECRET_BATCH_LOG - level);
+                let pre_len = (mid_start_node - first_node) as usize;
+                let mid_len = (mid_end_node - mid_start_node) as usize;
+                if pre_len > 0 {
+                    compute_general_nodes(seed, range, level, first_node, &mut out[..pre_len]);
+                }
+                vrf_batch_subtrees(
+                    seed,
+                    first_full_batch,
+                    (end_full_batch - first_full_batch) as usize,
+                    level,
+                    &mut out[pre_len..pre_len + mid_len],
+                );
+                if pre_len + mid_len < out.len() {
+                    compute_general_nodes(
+                        seed,
+                        range,
+                        level,
+                        mid_end_node,
+                        &mut out[pre_len + mid_len..],
+                    );
+                }
+                return;
+            }
+            compute_general_nodes(seed, range, level, first_node, out);
+        } else {
+            // `level > SECRET_BATCH_LOG`: each cached node spans `2^(level - 10)` secret batches.
+            let batches_per_node = 1usize << (level - SECRET_BATCH_LOG);
+            let mut batch_roots = vec![[0u8; VALUE_LEN]; batches_per_node];
+            let mut parents = vec![[0u8; VALUE_LEN]; batches_per_node / 2];
+            for (k, dst) in out.iter_mut().enumerate() {
+                let node_idx = first_node + k as u64;
+                if outside(range, level, node_idx) {
+                    *dst = surrogate(seed, level, node_idx);
+                    continue;
+                }
+                let first_b = node_idx << (level - SECRET_BATCH_LOG);
+                compute_cached_range(seed, range, SECRET_BATCH_LOG, first_b, &mut batch_roots);
+                let mut count = batches_per_node;
+                for z in SECRET_BATCH_LOG + 1..=level {
+                    let parent_count = count / 2;
+                    vrf_hash_nodes(&batch_roots[..count], &mut parents[..parent_count]);
+                    let first_j = first_b >> (z - SECRET_BATCH_LOG);
+                    for (off, val) in parents[..parent_count].iter_mut().enumerate() {
+                        let j = first_j + off as u64;
+                        if outside(range, z, j) {
+                            *val = surrogate(seed, z, j);
+                        }
+                    }
+                    batch_roots[..parent_count].copy_from_slice(&parents[..parent_count]);
+                    count = parent_count;
+                }
+                *dst = batch_roots[0];
+            }
+        }
+    }
+
+    fn compute_general_nodes(
+        seed: &Seed,
+        range: &Range<u64>,
+        level: usize,
+        first_node: u64,
+        out: &mut [Value],
+    ) {
+        let below = first_node << level..(first_node + out.len() as u64) << level;
+        let (mut secs, mut levels) = subtrees(seed, range, below, level);
+        wipe(&mut secs);
+        out.copy_from_slice(levels.pop().expect("a subtree has a top level").as_slice());
+    }
+
+    /// Computes `(secret, path[0..level])` for `slot` inside its `2^level` subtree `below`.
+    fn prove_subtree(
+        seed: &Seed,
+        range: &Range<u64>,
+        below: Range<u64>,
+        height: usize,
+        slot: u64,
+    ) -> (Value, [Value; TREE_DEPTH]) {
+        let mut path = [[0u8; VALUE_LEN]; TREE_DEPTH];
+        if height <= SECRET_BATCH_LOG {
+            let count = (below.end - below.start) as usize;
+            let batch_idx = below.start >> SECRET_BATCH_LOG;
+            let start_in_batch = (below.start & ((1 << SECRET_BATCH_LOG) - 1)) as usize;
+            let needed = start_in_batch + count;
+            let mut batch_secs = [[0u8; VALUE_LEN]; 1 << SECRET_BATCH_LOG];
+            vrf_secret_batch_single(seed, batch_idx, &mut batch_secs[..needed]);
+            let secs = &batch_secs[start_in_batch..needed];
+            let secret = secs[(slot - below.start) as usize];
+
+            let mut cur = [[0u8; VALUE_LEN]; 1 << SECRET_BATCH_LOG];
+            let mut next = [[0u8; VALUE_LEN]; 1 << (SECRET_BATCH_LOG - 1)];
+            vrf_hash_leaves(below.start, secs, &mut cur[..count]);
+            wipe(&mut batch_secs[..needed]);
+
+            let mut cur_len = count;
+            for z in 0..height {
+                let first_j = below.start >> z;
+                if below.start < range.start || below.end > range.end {
+                    for (off, val) in cur[..cur_len].iter_mut().enumerate() {
+                        let j = first_j + off as u64;
+                        if outside(range, z, j) {
+                            *val = surrogate(seed, z, j);
+                        }
+                    }
+                }
+                let sibling = (slot >> z) ^ 1;
+                path[z] = cur[(sibling - first_j) as usize];
+                let parent_count = cur_len / 2;
+                vrf_hash_nodes(&cur[..cur_len], &mut next[..parent_count]);
+                cur[..parent_count].copy_from_slice(&next[..parent_count]);
+                cur_len = parent_count;
+            }
+            (secret, path)
+        } else {
+            // `height > 10`: compute the target slot's 1,024-slot batch for `0..10`, and fuse all
+            // remaining batches in `below` at level 10 for `10..height`!
+            let batch_idx = slot >> SECRET_BATCH_LOG;
+            let batch_range = batch_idx << SECRET_BATCH_LOG..(batch_idx + 1) << SECRET_BATCH_LOG;
+            let (secret, sub_path) =
+                prove_subtree(seed, range, batch_range, SECRET_BATCH_LOG, slot);
+            path[..SECRET_BATCH_LOG].copy_from_slice(&sub_path[..SECRET_BATCH_LOG]);
+
+            let first_b = below.start >> SECRET_BATCH_LOG;
+            let num_b = 1usize << (height - SECRET_BATCH_LOG);
+            let mut cur = vec![[0u8; VALUE_LEN]; num_b];
+            compute_cached_range(seed, range, SECRET_BATCH_LOG, first_b, &mut cur);
+            let mut next = vec![[0u8; VALUE_LEN]; num_b / 2];
+
+            for z in SECRET_BATCH_LOG..height {
+                let first_j = below.start >> z;
+                let sibling = (slot >> z) ^ 1;
+                path[z] = cur[(sibling - first_j) as usize];
+                let parent_count = cur.len() / 2;
+                vrf_hash_nodes(&cur, &mut next[..parent_count]);
+                if below.start < range.start || below.end > range.end {
+                    let parent_first = below.start >> (z + 1);
+                    for (off, val) in next[..parent_count].iter_mut().enumerate() {
+                        let j = parent_first + off as u64;
+                        if outside(range, z + 1, j) {
+                            *val = surrogate(seed, z + 1, j);
+                        }
+                    }
+                }
+                cur.truncate(parent_count);
+                cur.copy_from_slice(&next[..parent_count]);
+            }
+            (secret, path)
+        }
+    }
+
     /// Secrets of `below` and levels `0..=height` over them, with pruned nodes replaced by
     /// surrogates. Caller wipes the returned secrets.
     fn subtrees(
@@ -627,20 +833,15 @@ mod proving {
         height: usize,
     ) -> (Vec<Value>, Vec<Vec<Value>>) {
         let secs = secrets(seed, below.clone());
-        let mut leaves: Vec<[u8; LEAF_INPUT_LEN]> = below
-            .clone()
-            .zip(&secs)
-            .map(|(i, secret)| {
-                concat::<LEAF_INPUT_LEN>(&[VRF_LEAF_DOMAIN, secret, &i.to_le_bytes()])
-            })
-            .collect();
-        let mut levels = vec![shake40_each(&leaves)];
-        wipe(&mut leaves);
+        let mut leaves = vec![[0u8; VALUE_LEN]; secs.len()];
+        vrf_hash_leaves(below.start, &secs, &mut leaves);
+        let mut levels = vec![leaves];
         for z in 0..=height {
             if z > 0 {
-                levels.push(shake40_each(
-                    levels[z - 1].as_flattened().as_chunks::<NODE_INPUT_LEN>().0,
-                ));
+                let prev = &levels[z - 1];
+                let mut parents = vec![[0u8; VALUE_LEN]; prev.len() / 2];
+                vrf_hash_nodes(prev, &mut parents);
+                levels.push(parents);
             }
             for (j, value) in (below.start >> z..).zip(&mut levels[z]) {
                 if outside(range, z, j) {
@@ -669,17 +870,29 @@ mod proving {
     /// Secrets for non-empty `slots`, squeezing each covering 1024-slot batch in lockstep.
     fn secrets(seed: &Seed, slots: Range<u64>) -> Vec<Value> {
         let batches = slots.start >> SECRET_BATCH_LOG..((slots.end - 1) >> SECRET_BATCH_LOG) + 1;
-        let per_batch = if batches.end - batches.start > 1 {
+        let num_batches = (batches.end - batches.start) as usize;
+        let per_batch = if num_batches > 1 {
             1 << SECRET_BATCH_LOG
         } else {
             (slots.end - (batches.start << SECRET_BATCH_LOG)) as usize
         };
         let len = VALUE_LEN * per_batch;
+        let mut stream = vec![0u8; num_batches * len];
+        if num_batches == 1 {
+            let mut vals = vec![[0u8; VALUE_LEN]; per_batch];
+            vrf_secret_batch_single(seed, batches.start, &mut vals);
+            let out: Vec<Value> = slots
+                .map(|s| vals[(s & ((1 << SECRET_BATCH_LOG) - 1)) as usize])
+                .collect();
+            wipe(&mut vals);
+            return out;
+        }
         let mut inputs: Vec<u8> = batches
             .clone()
-            .flat_map(|b| concat::<SECRET_INPUT_LEN>(&[VRF_SECRET_DOMAIN, seed, &b.to_le_bytes()]))
+            .flat_map(|b| {
+                concat::<SECRET_INPUT_LEN>(&[VRF_SECRET_DOMAIN, seed, &b.to_le_bytes()])
+            })
             .collect();
-        let mut stream = vec![0u8; (batches.end - batches.start) as usize * len];
         shake256_many(&inputs, SECRET_INPUT_LEN, &mut stream, len);
         wipe(&mut inputs);
         let values = stream.as_chunks::<VALUE_LEN>().0;
@@ -690,17 +903,6 @@ mod proving {
             })
             .collect();
         wipe(&mut stream);
-        out
-    }
-
-    fn shake40_each<const N: usize>(inputs: &[[u8; N]]) -> Vec<Value> {
-        let mut out = vec![[0u8; VALUE_LEN]; inputs.len()];
-        shake256_many(
-            inputs.as_flattened(),
-            N,
-            out.as_flattened_mut(),
-            VALUE_LEN,
-        );
         out
     }
 
