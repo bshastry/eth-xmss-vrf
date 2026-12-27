@@ -94,7 +94,7 @@ impl fmt::Display for Error {
                 write!(f, "VRF proof for slot {slot} does not verify")
             }
             #[cfg(feature = "gpu")]
-            Self::Gpu(message) => write!(f, "leanXMSS GPU error: {message}"),
+            Self::Gpu(message) => write!(f, "GPU error: {message}"),
         }
     }
 }

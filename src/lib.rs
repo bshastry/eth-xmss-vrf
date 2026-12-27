@@ -13,11 +13,15 @@
 #![cfg_attr(not(any(test, feature = "cli")), warn(unused_crate_dependencies))]
 
 mod error;
+#[cfg(feature = "gpu")]
+mod gpu;
 mod keccak;
 pub mod vrf;
 pub mod xmss;
 
 pub use error::{Encoding, Error};
+#[cfg(feature = "gpu")]
+pub use gpu::GpuKeygen;
 
 /// Byte length of a [`Seed`], the whole secret material of an XMSS or VRF key.
 pub const SEED_LEN: usize = 32;
