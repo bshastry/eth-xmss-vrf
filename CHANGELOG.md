@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.0](https://github.com/ethereum/eth-xmss-vrf/compare/v0.2.0...v0.3.0) (2026-12-28)
+
+
+### Features
+
+* dynamic CPU keygen work queue, thread control, progress, and cancellation ([#68](https://github.com/ethereum/eth-xmss-vrf/issues/68)) ([44dc827](https://github.com/ethereum/eth-xmss-vrf/commit/44dc8271cf95af38d597e8d4c052e39009bd3b58))
+* **python:** add Windows ARM64 (win_arm64) wheel build ([#64](https://github.com/ethereum/eth-xmss-vrf/issues/64)) ([26b64d1](https://github.com/ethereum/eth-xmss-vrf/commit/26b64d1d7ca52ff4bb47c5c3f730883c9b9f37b2))
+
 ## [0.2.0](https://github.com/ethereum/eth-xmss-vrf/compare/v0.1.0...v0.2.0) (2026-12-27)
 
 
