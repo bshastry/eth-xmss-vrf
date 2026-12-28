@@ -82,6 +82,25 @@ jobs:
           test -n "$TAG"
           gh workflow run release-python.yml --ref "$TAG" -f ref="$TAG" -f dry_run=false
 
+  # npm Trusted Publishing binds to the top-level workflow filename (`release-node.yml`), and
+  # releases created with GITHUB_TOKEN do not trigger `on: release` workflows.
+  dispatch-node-release:
+    needs: release-please
+    if: ${{ needs.release-please.outputs.release_created == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch Release Node.js (npm)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.release-please.outputs.tag_name }}
+        run: |
+          set -euo pipefail
+          test -n "$TAG"
+          gh workflow run release-node.yml --ref "$TAG" -f ref="$TAG" -f dry_run=false
+
   release-zig:
     needs: release-please
     if: ${{ needs.release-please.outputs.release_created == 'true' }}
