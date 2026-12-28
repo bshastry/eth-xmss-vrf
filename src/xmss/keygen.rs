@@ -51,6 +51,23 @@ impl core::fmt::Debug for SecretKey {
 }
 
 impl SecretKey {
+    fn from_tree(
+        key_seed: &Seed,
+        public_param: PublicParam,
+        sk_prf: Zeroizing<SkPrf>,
+        tree: Tree,
+    ) -> Self {
+        Self {
+            key_seed: *key_seed,
+            sk_prf: *sk_prf,
+            public_key: PublicKey {
+                public_param,
+                merkle_root: tree.root(),
+            },
+            tree,
+        }
+    }
+
     pub(super) fn from_cache(
         key_seed: &Seed,
         log_lifetime: u32,
@@ -62,15 +79,7 @@ impl SecretKey {
             return None;
         }
         let tree = Tree::load(&public_param, key_seed, log_lifetime, cached)?;
-        Some(Self {
-            key_seed: *key_seed,
-            sk_prf: *sk_prf,
-            public_key: PublicKey {
-                public_param,
-                merkle_root: tree.root(),
-            },
-            tree,
-        })
+        Some(Self::from_tree(key_seed, public_param, sk_prf, tree))
     }
 
     /// Derives a key over leaf indices `0..2^log_lifetime` (`log_lifetime <= 32`) deterministically
@@ -114,20 +123,9 @@ impl SecretKey {
         let Some(leaves) = leaf_range(log_lifetime) else {
             return Err(Error::InvalidLogLifetime { log_lifetime });
         };
-        if options.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
         let (public_param, sk_prf) = key_values(seed, &leaves);
         let tree = Tree::build(&public_param, seed, log_lifetime, options)?;
-        Ok(Self {
-            key_seed: *seed,
-            sk_prf: *sk_prf,
-            public_key: PublicKey {
-                public_param,
-                merkle_root: tree.root(),
-            },
-            tree,
-        })
+        Ok(Self::from_tree(seed, public_param, sk_prf, tree))
     }
 
     /// Derives a key over leaf indices `0..2^log_lifetime` (`log_lifetime <= 32`) using the GPU for
@@ -155,15 +153,7 @@ impl SecretKey {
         };
         let (public_param, sk_prf) = key_values(seed, &leaves);
         let tree = Tree::build_gpu(gpu, &public_param, seed, log_lifetime)?;
-        Ok(Self {
-            key_seed: *seed,
-            sk_prf: *sk_prf,
-            public_key: PublicKey {
-                public_param,
-                merkle_root: tree.root(),
-            },
-            tree,
-        })
+        Ok(Self::from_tree(seed, public_param, sk_prf, tree))
     }
 
     /// Encodes the key as its 32-byte secret seed.
@@ -252,23 +242,17 @@ impl Tree {
         log_lifetime: u32,
         options: KeygenOptions<'_>,
     ) -> Result<Self, Error> {
-        let count = cached_nodes(log_lifetime);
-        let (threads, cancel, mut reporter) = options.into_parts(count as u64);
-        let mut cached = vec![[0u8; N]; count];
         run_parallel_chunks(
-            &mut cached,
+            cached_nodes(log_lifetime),
+            [0u8; N],
             1,
-            threads,
-            cancel.as_ref(),
-            &mut reporter,
+            options,
             |chunk_idx, dst| {
-                let j = chunk_idx as u32;
-                dst[0] = subtree(pp, seed, log_lifetime, j << CACHED_LEVEL)[CACHED_LEVEL][0];
+                dst[0] = subtree(pp, seed, log_lifetime, (chunk_idx as u32) << CACHED_LEVEL)
+                    [CACHED_LEVEL][0];
             },
-        )?;
-        let tree = Self::from_cached_level(pp, seed, log_lifetime, cached);
-        reporter.finish_and_check(cancel.as_ref())?;
-        Ok(tree)
+            |cached| Self::from_cached_level(pp, seed, log_lifetime, cached),
+        )
     }
 
     #[cfg(feature = "gpu")]

@@ -72,16 +72,15 @@ fn parse_threads(val: &str) -> Result<NonZeroUsize, String> {
     NonZeroUsize::new(n).ok_or_else(|| "--threads must be at least 1, got 0".to_owned())
 }
 
-fn resolve_threads(requested: Option<NonZeroUsize>) -> NonZeroUsize {
-    requested.unwrap_or_else(|| std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN))
-}
-
-fn format_thread_budget(threads: NonZeroUsize) -> String {
-    if threads.get() == 1 {
+fn cpu_threads(requested: Option<NonZeroUsize>) -> (NonZeroUsize, String) {
+    let threads = requested
+        .unwrap_or_else(|| std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN));
+    let label = if threads.get() == 1 {
         "1 thread".to_owned()
     } else {
         format!("up to {threads} threads")
-    }
+    };
+    (threads, label)
 }
 
 fn parse_xmss_keygen_args(mut args: impl Iterator<Item = String>) -> Result<XmssKeygenArgs, String> {
@@ -367,8 +366,7 @@ fn generate_xmss_key(
             )
         }
     } else {
-        let threads = resolve_threads(args.threads);
-        let label = format_thread_budget(threads);
+        let (threads, label) = cpu_threads(args.threads);
         eprintln!(
             "Generating leanXMSS key (b={}, 2^{} leaves) on CPU ({label})...",
             args.b, args.b
@@ -432,8 +430,7 @@ fn run_vrf_keygen(args: VrfKeygenArgs) -> Result<(), String> {
         None => random_seed()?,
     };
 
-    let threads = resolve_threads(args.threads);
-    let label = format_thread_budget(threads);
+    let (threads, label) = cpu_threads(args.threads);
     eprintln!(
         "Generating leanVRF key (slots {}..={}) on CPU ({label})...",
         args.first, args.last
@@ -583,44 +580,31 @@ mod tests {
 
     #[test]
     fn parse_args_accepts_and_validates_threads() {
-        fn args<'a>(xs: &'a [&'a str]) -> impl Iterator<Item = String> + 'a {
+        fn mk<'a>(xs: &'a [&'a str]) -> impl Iterator<Item = String> + 'a {
             xs.iter().copied().map(str::to_owned)
         }
 
-        let xmss = parse_xmss_keygen_args(args(&["--out", "/tmp/x", "--b", "11", "--threads", "2"]))
+        let xmss = parse_xmss_keygen_args(mk(&["--out", "/tmp/x", "--b", "11", "--threads", "2"]))
             .unwrap();
         assert_eq!(xmss.threads, NonZeroUsize::new(2));
 
-        let err = parse_xmss_keygen_args(args(&["--out", "/tmp/x", "--threads", "0"]))
-            .err()
-            .unwrap();
-        assert!(err.contains("at least 1"), "unexpected error: {err}");
-
-        assert!(parse_xmss_keygen_args(args(&["--out", "/tmp/x", "--threads", "abc"])).is_err());
-        assert!(parse_xmss_keygen_args(args(&["--out", "/tmp/x", "--threads"])).is_err());
-        assert!(
-            parse_xmss_keygen_args(args(&["--out", "/tmp/x", "--gpu", "--threads", "2"])).is_err()
-        );
-
-        let vrf = parse_vrf_keygen_args(args(&[
-            "--out",
-            "/tmp/v",
-            "--first",
-            "0",
-            "--last",
-            "10",
-            "--threads",
-            "2",
+        let vrf = parse_vrf_keygen_args(mk(&[
+            "--out", "/tmp/v", "--first", "0", "--last", "10", "--threads", "2",
         ]))
         .unwrap();
         assert_eq!(vrf.threads, NonZeroUsize::new(2));
 
-        let err = parse_vrf_keygen_args(args(&["--out", "/tmp/v", "--threads", "0"]))
-            .err()
-            .unwrap();
-        assert!(err.contains("at least 1"), "unexpected error: {err}");
+        for zero in [
+            parse_xmss_keygen_args(mk(&["--out", "/tmp/x", "--threads", "0"])).err(),
+            parse_vrf_keygen_args(mk(&["--out", "/tmp/v", "--threads", "0"])).err(),
+        ] {
+            assert!(zero.unwrap().contains("at least 1"));
+        }
 
-        assert!(parse_vrf_keygen_args(args(&["--out", "/tmp/v", "--threads", "abc"])).is_err());
-        assert!(parse_vrf_keygen_args(args(&["--out", "/tmp/v", "--threads"])).is_err());
+        for bad in [&["--out", "/tmp/x", "--threads", "abc"][..], &["--out", "/tmp/x", "--threads"]] {
+            assert!(parse_xmss_keygen_args(mk(bad)).is_err());
+            assert!(parse_vrf_keygen_args(mk(bad)).is_err());
+        }
+        assert!(parse_xmss_keygen_args(mk(&["--out", "/tmp/x", "--gpu", "--threads", "2"])).is_err());
     }
 }

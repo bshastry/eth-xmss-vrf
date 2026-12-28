@@ -393,36 +393,24 @@ mod proving {
                     last: *slots.end(),
                 });
             };
-            if options.is_cancelled() {
-                return Err(Error::Cancelled);
-            }
             let (level, first, last) = layer(&range);
-            let end = last + 1;
-            let count = (end - first) as usize;
+            let count = (last + 1 - first) as usize;
             // A chunk of cached nodes at a time, so batched SHAKE256 fills SIMD lanes.
             let chunk = (1usize << CHUNK_LOG >> level).max(1);
-
-            let (threads, cancel, mut reporter) = options.into_parts(count as u64);
-            let mut cache = vec![[0u8; VALUE_LEN]; count];
             let range_ref = &range;
             run_parallel_chunks(
-                &mut cache,
+                count,
+                [0u8; VALUE_LEN],
                 chunk,
-                threads,
-                cancel.as_ref(),
-                &mut reporter,
+                options,
                 |chunk_idx, dst| {
                     let j = first + (chunk_idx * chunk) as u64;
                     let below = j << level..(j + dst.len() as u64) << level;
-                    let (secs, mut levels) = subtrees(seed, range_ref, below, level);
-                    drop(secs);
-                    dst.copy_from_slice(levels.pop().expect("a subtree has a top level").as_slice());
+                    let (_, mut levels) = subtrees(seed, range_ref, below, level);
+                    dst.copy_from_slice(&levels.pop().expect("a subtree has a top level"));
                 },
-            )?;
-
-            let key = Self::cached(*seed, range, level, cache);
-            reporter.finish_and_check(cancel.as_ref())?;
-            Ok(key)
+                |cache| Self::cached(*seed, range_ref.clone(), level, cache),
+            )
         }
 
         /// Rebuilds a key from its 32-byte seed, authentic 40-byte public key (root), and cache
@@ -615,12 +603,14 @@ mod proving {
             (slots.end - (batches.start << SECRET_BATCH_LOG)) as usize
         };
         let len = VALUE_LEN * per_batch;
-        let inputs: Zeroizing<Vec<u8>> = Zeroizing::new(
-            batches
-                .clone()
-                .flat_map(|b| concat::<SECRET_INPUT_LEN>(&[VRF_SECRET_DOMAIN, seed, &b.to_le_bytes()]))
-                .collect(),
-        );
+        let mut inputs = Zeroizing::new(Vec::with_capacity(
+            (batches.end - batches.start) as usize * SECRET_INPUT_LEN,
+        ));
+        for b in batches.clone() {
+            inputs.extend_from_slice(VRF_SECRET_DOMAIN);
+            inputs.extend_from_slice(seed);
+            inputs.extend_from_slice(&b.to_le_bytes());
+        }
         let mut stream = Zeroizing::new(vec![0u8; (batches.end - batches.start) as usize * len]);
         shake256_many(&inputs, SECRET_INPUT_LEN, &mut stream, len);
         drop(inputs);
