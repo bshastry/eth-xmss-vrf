@@ -20,7 +20,7 @@ use super::{
     PublicParam, SEED_LEN, SEED_TAG, Seed, V,
 };
 use crate::keccak::{OUT_LEN, hash_many, shake256, shake256_many, wipe};
-use crate::keygen::run_parallel_chunks;
+use crate::keygen::par_fill_chunks;
 use crate::{Error, KeygenOptions};
 
 /// A stateful leanXMSS secret key holding the seed, `SK.prf`, public key, and cached upper tree
@@ -240,19 +240,17 @@ impl Tree {
         pp: &PublicParam,
         seed: &Seed,
         log_lifetime: u32,
-        options: KeygenOptions<'_>,
+        mut options: KeygenOptions<'_>,
     ) -> Result<Self, Error> {
-        run_parallel_chunks(
-            cached_nodes(log_lifetime),
-            [0u8; N],
-            1,
-            options,
-            |chunk_idx, dst| {
-                dst[0] = subtree(pp, seed, log_lifetime, (chunk_idx as u32) << CACHED_LEVEL)
-                    [CACHED_LEVEL][0];
-            },
-            |cached| Self::from_cached_level(pp, seed, log_lifetime, cached),
-        )
+        options.check_cancelled()?;
+        let mut cached = vec![[0u8; N]; cached_nodes(log_lifetime)];
+        let progress = par_fill_chunks(&mut cached, 1, options, |chunk_idx, dst| {
+            dst[0] = subtree(pp, seed, log_lifetime, (chunk_idx as u32) << CACHED_LEVEL)
+                [CACHED_LEVEL][0];
+        })?;
+        let tree = Self::from_cached_level(pp, seed, log_lifetime, cached);
+        progress.finish()?;
+        Ok(tree)
     }
 
     #[cfg(feature = "gpu")]

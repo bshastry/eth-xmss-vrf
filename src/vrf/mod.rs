@@ -310,7 +310,7 @@ mod proving {
         VALUE_LEN, VRF_LEAF_DOMAIN, VRF_SECRET_DOMAIN, VRF_SURROGATE_DOMAIN, Value, shake40,
     };
     use crate::keccak::{shake256_many, wipe};
-    use crate::keygen::run_parallel_chunks;
+    use crate::keygen::par_fill_chunks;
     use crate::{Error, KeygenOptions};
 
     /// Height of the subtree one secret batch covers: `2^SECRET_BATCH_LOG` = 1,024 secrets.
@@ -385,7 +385,7 @@ mod proving {
         pub fn from_seed_with_options(
             seed: &Seed,
             slots: RangeInclusive<Slot>,
-            options: KeygenOptions<'_>,
+            mut options: KeygenOptions<'_>,
         ) -> Result<Self, Error> {
             let Some(range) = span(&slots) else {
                 return Err(Error::InvalidVrfRange {
@@ -393,24 +393,22 @@ mod proving {
                     last: *slots.end(),
                 });
             };
+            options.check_cancelled()?;
             let (level, first, last) = layer(&range);
             let count = (last + 1 - first) as usize;
             // A chunk of cached nodes at a time, so batched SHAKE256 fills SIMD lanes.
             let chunk = (1usize << CHUNK_LOG >> level).max(1);
+            let mut cache = vec![[0u8; VALUE_LEN]; count];
             let range_ref = &range;
-            run_parallel_chunks(
-                count,
-                [0u8; VALUE_LEN],
-                chunk,
-                options,
-                |chunk_idx, dst| {
-                    let j = first + (chunk_idx * chunk) as u64;
-                    let below = j << level..(j + dst.len() as u64) << level;
-                    let (_, mut levels) = subtrees(seed, range_ref, below, level);
-                    dst.copy_from_slice(&levels.pop().expect("a subtree has a top level"));
-                },
-                |cache| Self::cached(*seed, range_ref.clone(), level, cache),
-            )
+            let progress = par_fill_chunks(&mut cache, chunk, options, |chunk_idx, dst| {
+                let j = first + (chunk_idx * chunk) as u64;
+                let below = j << level..(j + dst.len() as u64) << level;
+                let (_, mut levels) = subtrees(seed, range_ref, below, level);
+                dst.copy_from_slice(&levels.pop().expect("a subtree has a top level"));
+            })?;
+            let key = Self::cached(*seed, range, level, cache);
+            progress.finish()?;
+            Ok(key)
         }
 
         /// Rebuilds a key from its 32-byte seed, authentic 40-byte public key (root), and cache

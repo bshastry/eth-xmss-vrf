@@ -1,5 +1,6 @@
 //! Python bindings for Ethereum post-quantum leanXMSS signatures and leanVRF.
 
+use std::cell::RefCell;
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -70,26 +71,64 @@ fn fixed<const N: usize>(bytes: &[u8], name: &str) -> PyResult<[u8; N]> {
     })
 }
 
-fn parse_threads(threads: Option<&Bound<'_, PyAny>>) -> PyResult<Option<NonZeroUsize>> {
-    let Some(obj) = threads else {
-        return Ok(None);
-    };
-    if obj.is_instance_of::<PyBool>() {
-        return Err(PyTypeError::new_err(
-            "threads must be a positive integer or None, not bool",
-        ));
+/// Positive CPU thread count (`>= 1`, rejecting `bool` even though `bool` subclasses `int`).
+struct ThreadCount(NonZeroUsize);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for ThreadCount {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        if obj.is_instance_of::<PyBool>() {
+            return Err(PyTypeError::new_err(
+                "threads must be a positive integer or None, not bool",
+            ));
+        }
+        let n: isize = obj.extract()?;
+        usize::try_from(n)
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .map(Self)
+            .ok_or_else(|| PyValueError::new_err("threads must be at least 1"))
     }
-    let n: isize = obj.extract()?;
-    usize::try_from(n)
-        .ok()
-        .and_then(NonZeroUsize::new)
-        .map(Some)
-        .ok_or_else(|| PyValueError::new_err("threads must be at least 1"))
 }
 
-fn check_interrupted(py: Python<'_>, cancel: Option<&Py<PyAny>>) -> PyResult<()> {
+/// Validated callable passed to `on_progress(done, total)`.
+struct ProgressCallback(Py<PyAny>);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for ProgressCallback {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        if obj.is_callable() {
+            Ok(Self(obj.to_owned().unbind()))
+        } else {
+            Err(PyTypeError::new_err("on_progress must be callable or None"))
+        }
+    }
+}
+
+/// Validated cancellation object exposing a callable `.is_set()` method (e.g. `threading.Event`).
+struct CancelHandle(Py<PyAny>);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for CancelHandle {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        let bad_type = || {
+            PyTypeError::new_err("cancel must expose a callable is_set() method or be None")
+        };
+        match obj.getattr(intern!(obj.py(), "is_set")) {
+            Ok(is_set) if is_set.is_callable() => Ok(Self(obj.to_owned().unbind())),
+            Ok(_) => Err(bad_type()),
+            Err(err) if err.is_instance_of::<PyAttributeError>(obj.py()) => Err(bad_type()),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+fn check_interrupted(py: Python<'_>, cancel: Option<&CancelHandle>) -> PyResult<()> {
     py.check_signals()?;
-    if let Some(ev) = cancel
+    if let Some(CancelHandle(ev)) = cancel
         && ev
             .bind(py)
             .call_method0(intern!(py, "is_set"))?
@@ -100,100 +139,65 @@ fn check_interrupted(py: Python<'_>, cancel: Option<&Py<PyAny>>) -> PyResult<()>
     Ok(())
 }
 
-/// Validated Python keygen options (`threads`, `on_progress`, `cancel`) decoupled from execution
-/// so scheme-specific argument checks still take precedence over pre-set cancellation.
-struct PyKeygenOptions {
-    threads: Option<NonZeroUsize>,
-    on_progress: Option<Py<PyAny>>,
-    cancel: Option<Py<PyAny>>,
-}
+/// Runs key generation without holding the GIL, periodically re-attaching on the calling thread
+/// via [`KeygenOptions::with_cancel_check`] to check Python signals (`SIGINT`) and
+/// `cancel.is_set()`, and invoking `on_progress(done, total)` only when the caller provided one.
+///
+/// On the first `PyErr` or cancellation, all Rust worker threads are signalled to stop and joined
+/// while detached from the GIL before returning the preserved error.
+fn run_keygen<T, F>(
+    py: Python<'_>,
+    threads: Option<ThreadCount>,
+    on_progress: Option<ProgressCallback>,
+    cancel: Option<CancelHandle>,
+    work: F,
+) -> PyResult<T>
+where
+    T: Send,
+    F: FnOnce(KeygenOptions<'_>) -> Result<T, Error> + Send,
+{
+    check_interrupted(py, cancel.as_ref())?;
 
-impl PyKeygenOptions {
-    fn parse(
-        threads: Option<&Bound<'_, PyAny>>,
-        on_progress: Option<&Bound<'_, PyAny>>,
-        cancel: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Self> {
-        let threads = parse_threads(threads)?;
-        let on_progress = match on_progress {
-            None => None,
-            Some(cb) if cb.is_callable() => Some(cb.clone().unbind()),
-            Some(_) => return Err(PyTypeError::new_err("on_progress must be callable or None")),
-        };
-        let cancel = match cancel {
-            None => None,
-            Some(ev) => {
-                let bad_type = || {
-                    PyTypeError::new_err("cancel must expose a callable is_set() method or be None")
-                };
-                match ev.getattr(intern!(ev.py(), "is_set")) {
-                    Ok(is_set) if is_set.is_callable() => Some(ev.clone().unbind()),
-                    Ok(_) => return Err(bad_type()),
-                    Err(err) if err.is_instance_of::<PyAttributeError>(ev.py()) => {
-                        return Err(bad_type());
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-        };
-        Ok(Self {
-            threads,
-            on_progress,
-            cancel,
-        })
-    }
-
-    /// Runs key generation without holding the GIL, periodically re-attaching on the calling
-    /// thread to check Python signals (`SIGINT`), poll `cancel.is_set()`, and invoke
-    /// `on_progress(done, total)`.
-    ///
-    /// On the first `PyErr` or cancellation, the internal [`CancelToken`] is flipped and all Rust
-    /// worker threads are joined while detached from the GIL before returning the preserved error.
-    fn run<T, F>(self, py: Python<'_>, work: F) -> PyResult<T>
-    where
-        T: Send,
-        F: FnOnce(KeygenOptions<'_>) -> Result<T, Error> + Send,
-    {
-        check_interrupted(py, self.cancel.as_ref())?;
-
+    let (result, py_err) = native(py, move || {
         let token = CancelToken::new();
-        let mut py_err: Option<PyErr> = None;
-
-        let result = native(py, || {
-            let mut options = KeygenOptions::new().with_cancel(token.clone());
-            if let Some(threads) = self.threads {
-                options = options.with_threads(threads);
+        let py_err: RefCell<Option<PyErr>> = RefCell::new(None);
+        let mut options = KeygenOptions::new().with_cancel(token.clone());
+        if let Some(ThreadCount(threads)) = threads {
+            options = options.with_threads(threads);
+        }
+        let py_err_ref = &py_err;
+        let cancel_ref = cancel.as_ref();
+        options = options.with_cancel_check(move || {
+            if py_err_ref.borrow().is_some() {
+                return true;
             }
-            let on_progress = self.on_progress.as_ref();
-            let cancel = self.cancel.as_ref();
+            if let Err(err) = Python::attach(|py| check_interrupted(py, cancel_ref)) {
+                *py_err_ref.borrow_mut() = Some(err);
+                return true;
+            }
+            false
+        });
+        if let Some(ProgressCallback(cb)) = on_progress.as_ref() {
             let token_cb = token.clone();
-            let py_err_ref = &mut py_err;
             options = options.with_progress(move |done, total| {
-                if py_err_ref.is_some() {
+                if py_err_ref.borrow().is_some() {
                     return;
                 }
-                let err = Python::attach(|py| -> PyResult<()> {
-                    check_interrupted(py, cancel)?;
-                    if let Some(cb) = on_progress {
-                        cb.bind(py).call1((done, total))?;
-                        check_interrupted(py, cancel)?;
-                    }
-                    Ok(())
-                })
-                .err();
-                if let Some(err) = err {
-                    *py_err_ref = Some(err);
+                if let Err(err) = Python::attach(|py| cb.bind(py).call1((done, total)).map(|_| ()))
+                {
+                    *py_err_ref.borrow_mut() = Some(err);
                     token_cb.cancel();
                 }
             });
-            work(options)
-        });
-
-        if let Some(err) = py_err {
-            return Err(err);
         }
-        result?.map_err(api_error)
+        let res = work(options);
+        (res, py_err.into_inner())
+    })?;
+
+    if let Some(err) = py_err {
+        return Err(err);
     }
+    result.map_err(api_error)
 }
 
 /// A stateful leanXMSS secret key.
@@ -226,17 +230,16 @@ impl PyXmssSecretKey {
         py: Python<'_>,
         seed: &[u8],
         log_lifetime: u32,
-        threads: Option<&Bound<'_, PyAny>>,
-        on_progress: Option<&Bound<'_, PyAny>>,
-        cancel: Option<&Bound<'_, PyAny>>,
+        threads: Option<ThreadCount>,
+        on_progress: Option<ProgressCallback>,
+        cancel: Option<CancelHandle>,
     ) -> PyResult<Self> {
-        let opts = PyKeygenOptions::parse(threads, on_progress, cancel)?;
         let seed = ZeroizingSeed(fixed(seed, "seed")?);
         if log_lifetime > xmss::LOG_LIFETIME as u32 {
             return Err(api_error(Error::InvalidLogLifetime { log_lifetime }));
         }
         Ok(Self {
-            inner: opts.run(py, |options| {
+            inner: run_keygen(py, threads, on_progress, cancel, |options| {
                 xmss::SecretKey::from_seed_with_options(&seed.0, log_lifetime, options)
             })?,
         })
@@ -359,17 +362,16 @@ impl PyVrfSecretKey {
         seed: &[u8],
         first: vrf::Slot,
         last: vrf::Slot,
-        threads: Option<&Bound<'_, PyAny>>,
-        on_progress: Option<&Bound<'_, PyAny>>,
-        cancel: Option<&Bound<'_, PyAny>>,
+        threads: Option<ThreadCount>,
+        on_progress: Option<ProgressCallback>,
+        cancel: Option<CancelHandle>,
     ) -> PyResult<Self> {
-        let opts = PyKeygenOptions::parse(threads, on_progress, cancel)?;
         let seed = ZeroizingSeed(fixed(seed, "seed")?);
         if first > last {
             return Err(api_error(Error::InvalidVrfRange { first, last }));
         }
         Ok(Self {
-            inner: opts.run(py, |options| {
+            inner: run_keygen(py, threads, on_progress, cancel, |options| {
                 vrf::SecretKey::from_seed_with_options(&seed.0, first..=last, options)
             })?,
         })

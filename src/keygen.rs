@@ -4,16 +4,19 @@
 use core::fmt;
 use core::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::Error;
 
-/// Default minimum interval between intermediate progress callbacks.
+/// Default minimum interval between intermediate progress callbacks and cancel-check polls.
 const DEFAULT_PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Calling-thread progress callback receiving cumulative `(done, total)` work units.
 type ProgressCallback<'a> = Box<dyn FnMut(u64, u64) + 'a>;
+
+/// Calling-thread cooperative cancellation predicate returning `true` to cancel key generation.
+type CancelCheck<'a> = Box<dyn FnMut() -> bool + 'a>;
 
 /// Cooperative cancellation handle shared across CPU worker threads.
 ///
@@ -61,12 +64,13 @@ const _: () = {
 pub struct KeygenOptions<'a> {
     threads: Option<NonZeroUsize>,
     cancel: Option<CancelToken>,
+    cancel_check: Option<CancelCheck<'a>>,
     on_progress: Option<ProgressCallback<'a>>,
 }
 
 impl<'a> KeygenOptions<'a> {
     /// Creates default options: use [`std::thread::available_parallelism`], no cancellation token,
-    /// and no progress callback.
+    /// no cancellation poll callback, and no progress callback.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -91,6 +95,22 @@ impl<'a> KeygenOptions<'a> {
         self
     }
 
+    /// Attaches a calling-thread cancellation predicate invoked before allocation, periodically
+    /// (~every 50 ms) while workers run, around progress callbacks, and before/after finalization.
+    ///
+    /// Returning `true` aborts key generation cleanly with [`Error::Cancelled`]. This is intended
+    /// for FFI bindings that must periodically poll host-language signals (such as Python `SIGINT`)
+    /// or foreign cancellation handles (such as `threading.Event`) on the calling thread without
+    /// installing a synthetic progress callback. Replaces any previously configured predicate.
+    #[must_use]
+    pub fn with_cancel_check<F>(mut self, check: F) -> Self
+    where
+        F: FnMut() -> bool + 'a,
+    {
+        self.cancel_check = Some(Box::new(check));
+        self
+    }
+
     /// Attaches a progress callback receiving cumulative `(done, total)` work units.
     ///
     /// The callback is serialized and invoked **only on the calling thread** (never concurrently
@@ -105,6 +125,17 @@ impl<'a> KeygenOptions<'a> {
         self.on_progress = Some(Box::new(on_progress));
         self
     }
+
+    /// Returns [`Error::Cancelled`] if either [`Self::with_cancel`] or [`Self::with_cancel_check`]
+    /// reports cancellation.
+    pub(crate) fn check_cancelled(&mut self) -> Result<(), Error> {
+        if self.cancel.as_ref().is_some_and(CancelToken::is_cancelled)
+            || self.cancel_check.as_mut().is_some_and(|check| check())
+        {
+            return Err(Error::Cancelled);
+        }
+        Ok(())
+    }
 }
 
 impl fmt::Debug for KeygenOptions<'_> {
@@ -112,6 +143,7 @@ impl fmt::Debug for KeygenOptions<'_> {
         f.debug_struct("KeygenOptions")
             .field("threads", &self.threads)
             .field("cancel", &self.cancel)
+            .field("cancel_check", &self.cancel_check.as_ref().map(|_| ".."))
             .field("on_progress", &self.on_progress.as_ref().map(|_| ".."))
             .finish()
     }
@@ -138,63 +170,114 @@ impl Drop for AbortOnDrop<'_> {
     }
 }
 
-/// Allocates `count` items initialized to `init`, processes them in chunks of `chunk_size` via a
-/// dynamic work queue, runs `finalize` (e.g. upper-tree folding), and emits the final `(total,
-/// total)` progress callback on the calling thread.
+/// Shared progress & liveness state between worker threads and the sleeping coordinator thread.
+struct CoordinatorState {
+    completed: usize,
+    active_workers: usize,
+}
+
+/// Worker guard that signals `abort` on panic unwind and always decrements `active_workers` and
+/// wakes the coordinator thread when the worker exits.
+struct WorkerGuard<'a> {
+    abort: &'a AtomicBool,
+    coord: &'a (Mutex<CoordinatorState>, Condvar),
+    armed: bool,
+}
+
+impl Drop for WorkerGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.abort.store(true, Ordering::Release);
+        }
+        let mut st = self.coord.0.lock().unwrap_or_else(|e| e.into_inner());
+        st.active_workers -= 1;
+        self.coord.1.notify_one();
+    }
+}
+
+/// Carries the remaining calling-thread progress/cancellation state after [`par_fill_chunks`] so
+/// the caller can fold the upper tree and then emit the final `(total, total)` progress tick.
+pub(crate) struct FinalProgress<'a> {
+    total: u64,
+    last_done: u64,
+    cancel: Option<CancelToken>,
+    cancel_check: Option<CancelCheck<'a>>,
+    on_progress: Option<ProgressCallback<'a>>,
+}
+
+impl FinalProgress<'_> {
+    /// Checks cancellation, emits `(total, total)` if not yet reported, and checks cancellation
+    /// again so cancellations triggered inside the final callback are respected.
+    pub(crate) fn finish(mut self) -> Result<(), Error> {
+        let mut is_cancelled = || {
+            self.cancel.as_ref().is_some_and(CancelToken::is_cancelled)
+                || self.cancel_check.as_mut().is_some_and(|check| check())
+        };
+        if is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if let Some(cb) = self.on_progress.as_mut()
+            && self.last_done < self.total
+        {
+            cb(self.total, self.total);
+        }
+        if is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        Ok(())
+    }
+}
+
+/// Fills `items` in chunks of `chunk_size` via a dynamic work queue and returns a
+/// [`FinalProgress`] handle to emit the final `(total, total)` progress tick after upper-tree
+/// finalization.
 ///
-/// Worker 0 runs on the calling thread so `on_progress` is strictly serialized, calling-thread
-/// only, throttled, and strictly monotonic. Cancellation is checked before allocation, before each
-/// chunk, around intermediate callbacks, and before/after the final callback.
-pub(crate) fn run_parallel_chunks<T, R, F, G>(
-    count: usize,
-    init: T,
+/// When a `cancel_check` predicate is attached or `on_progress` is used with multiple threads,
+/// workers run on spawned threads while the calling thread sleeps on a [`Condvar`], waking on
+/// chunk completions or every ~50 ms. That keeps callbacks strictly calling-thread-only while
+/// preventing a slow chunk from stalling progress updates or signal/cancellation polling.
+pub(crate) fn par_fill_chunks<'a, T, F>(
+    items: &mut [T],
     chunk_size: usize,
-    options: KeygenOptions<'_>,
+    options: KeygenOptions<'a>,
     work: F,
-    finalize: G,
-) -> Result<R, Error>
+) -> Result<FinalProgress<'a>, Error>
 where
-    T: Copy + Send,
+    T: Send,
     F: Fn(usize, &mut [T]) + Sync,
-    G: FnOnce(Vec<T>) -> R,
 {
-    run_parallel_chunks_with_interval(
-        count,
-        init,
+    par_fill_chunks_with_intervals(
+        items,
         chunk_size,
         options,
         DEFAULT_PROGRESS_INTERVAL,
+        DEFAULT_PROGRESS_INTERVAL,
         work,
-        finalize,
     )
 }
 
-fn run_parallel_chunks_with_interval<T, R, F, G>(
-    count: usize,
-    init: T,
+fn par_fill_chunks_with_intervals<'a, T, F>(
+    items: &mut [T],
     chunk_size: usize,
-    options: KeygenOptions<'_>,
+    mut options: KeygenOptions<'a>,
     min_interval: Duration,
+    poll_interval: Duration,
     work: F,
-    finalize: G,
-) -> Result<R, Error>
+) -> Result<FinalProgress<'a>, Error>
 where
-    T: Copy + Send,
+    T: Send,
     F: Fn(usize, &mut [T]) + Sync,
-    G: FnOnce(Vec<T>) -> R,
 {
     assert!(chunk_size > 0);
+    options.check_cancelled()?;
     let KeygenOptions {
         threads,
         cancel,
+        mut cancel_check,
         mut on_progress,
     } = options;
-    let is_cancelled = || cancel.as_ref().is_some_and(CancelToken::is_cancelled);
-    if is_cancelled() {
-        return Err(Error::Cancelled);
-    }
 
-    let mut items = vec![init; count];
+    let count = items.len();
     let total = count as u64;
     let mut last_reported: Option<Instant> = None;
     let mut last_done = 0u64;
@@ -202,88 +285,256 @@ where
     if count > 0 {
         let threads = effective_threads(threads, count.div_ceil(chunk_size));
         let queue = Mutex::new(items.chunks_mut(chunk_size).enumerate());
-        let completed = AtomicUsize::new(0);
         let abort = AtomicBool::new(false);
+        let is_token_cancelled = || cancel.as_ref().is_some_and(CancelToken::is_cancelled);
+        let should_stop = || abort.load(Ordering::Acquire) || is_token_cancelled();
+        let use_coordinator = cancel_check.is_some() || (on_progress.is_some() && threads > 1);
 
-        let should_stop = || abort.load(Ordering::Acquire) || is_cancelled();
-        let step = || -> Option<u64> {
-            if should_stop() {
-                return None;
-            }
-            // Temporary MutexGuard drops at the semicolon before `work` runs.
-            let (chunk_idx, dst) = queue.lock().ok()?.next()?;
-            let len = dst.len();
-            work(chunk_idx, dst);
-            Some((completed.fetch_add(len, Ordering::AcqRel) + len) as u64)
-        };
-        let (abort_ref, step_ref) = (&abort, &step);
-
-        std::thread::scope(|scope| {
-            // Arm before spawning so any panic signals already-spawned workers to stop.
-            let mut caller_guard = AbortOnDrop(abort_ref, true);
-
-            for _ in 1..threads {
+        let done_count = if !use_coordinator {
+            // Fast path: no cancel_check, and either no progress callback or single-threaded.
+            let completed = AtomicUsize::new(0);
+            let step = || -> Option<u64> {
                 if should_stop() {
-                    break;
+                    return None;
                 }
-                let spawned = std::thread::Builder::new().spawn_scoped(scope, move || {
-                    let mut worker_guard = AbortOnDrop(abort_ref, true);
-                    while step_ref().is_some() {}
-                    worker_guard.1 = false;
-                });
-                if spawned.is_err() {
-                    // OS refused additional threads: continue with spawned workers + caller.
-                    break;
-                }
-            }
+                // Temporary MutexGuard drops at the semicolon before `work` runs.
+                let (chunk_idx, dst) = queue.lock().ok()?.next()?;
+                let len = dst.len();
+                work(chunk_idx, dst);
+                Some((completed.fetch_add(len, Ordering::AcqRel) + len) as u64)
+            };
+            let (abort_ref, step_ref) = (&abort, &step);
 
-            // Run worker 0 on the calling thread so progress callbacks never run off-thread.
-            while let Some(done) = step() {
-                if should_stop() {
-                    break;
-                }
-                if let Some(cb) = on_progress.as_mut()
-                    && done < total
-                    && done > last_done
-                {
-                    let now = Instant::now();
-                    if last_reported.is_none_or(|prev| now.duration_since(prev) >= min_interval) {
-                        last_done = done;
-                        last_reported = Some(now);
-                        cb(done, total);
+            std::thread::scope(|scope| {
+                let mut caller_guard = AbortOnDrop(abort_ref, true);
+                for _ in 1..threads {
+                    if should_stop() {
+                        break;
+                    }
+                    let spawned = std::thread::Builder::new().spawn_scoped(scope, move || {
+                        let mut worker_guard = AbortOnDrop(abort_ref, true);
+                        while step_ref().is_some() {}
+                        worker_guard.1 = false;
+                    });
+                    if spawned.is_err() {
+                        break;
                     }
                 }
-                if should_stop() {
-                    break;
+                while let Some(done) = step() {
+                    if should_stop() {
+                        break;
+                    }
+                    if let Some(cb) = on_progress.as_mut()
+                        && done < total
+                        && done > last_done
+                    {
+                        let now = Instant::now();
+                        if last_reported
+                            .is_none_or(|prev| now.duration_since(prev) >= min_interval)
+                        {
+                            last_done = done;
+                            last_reported = Some(now);
+                            cb(done, total);
+                        }
+                    }
+                    if should_stop() {
+                        break;
+                    }
                 }
-            }
-            caller_guard.1 = false;
-        });
+                caller_guard.1 = false;
+            });
 
-        if should_stop() || completed.load(Ordering::Acquire) < count {
+            completed.load(Ordering::Acquire)
+        } else {
+            // Coordinator path: spawn worker threads and keep the calling thread responsive on a
+            // Condvar for progress updates and periodic cancel_check polling.
+            let coord = (
+                Mutex::new(CoordinatorState {
+                    completed: 0,
+                    active_workers: 1, // Placeholder held until the spawn loop completes.
+                }),
+                Condvar::new(),
+            );
+            let (abort_ref, coord_ref, queue_ref, work_ref, should_stop_ref) =
+                (&abort, &coord, &queue, &work, &should_stop);
+
+            let check_stop = |cancel_check: &mut Option<CancelCheck<'a>>| -> bool {
+                if should_stop() {
+                    return true;
+                }
+                if let Some(check) = cancel_check.as_mut()
+                    && check()
+                {
+                    abort.store(true, Ordering::Release);
+                    return true;
+                }
+                false
+            };
+
+            std::thread::scope(|scope| {
+                let mut caller_guard = AbortOnDrop(abort_ref, true);
+                let mut spawned = 0usize;
+
+                for _ in 0..threads {
+                    if should_stop() {
+                        break;
+                    }
+                    coord_ref.0.lock().unwrap().active_workers += 1;
+                    let res = std::thread::Builder::new().spawn_scoped(scope, move || {
+                        let mut guard = WorkerGuard {
+                            abort: abort_ref,
+                            coord: coord_ref,
+                            armed: true,
+                        };
+                        loop {
+                            if should_stop_ref() {
+                                break;
+                            }
+                            let Some((chunk_idx, dst)) =
+                                queue_ref.lock().ok().and_then(|mut q| q.next())
+                            else {
+                                break;
+                            };
+                            let len = dst.len();
+                            work_ref(chunk_idx, dst);
+                            let mut st = coord_ref.0.lock().unwrap_or_else(|e| e.into_inner());
+                            st.completed += len;
+                            coord_ref.1.notify_one();
+                        }
+                        guard.armed = false;
+                    });
+                    if res.is_ok() {
+                        spawned += 1;
+                    } else {
+                        coord_ref.0.lock().unwrap().active_workers -= 1;
+                        break;
+                    }
+                }
+
+                // Release the spawn-phase placeholder.
+                {
+                    let mut st = coord_ref.0.lock().unwrap_or_else(|e| e.into_inner());
+                    st.active_workers -= 1;
+                    if st.active_workers == 0 {
+                        coord_ref.1.notify_one();
+                    }
+                }
+
+                if spawned == 0 {
+                    // OS refused all worker threads: fall back to inline execution on caller.
+                    while !check_stop(&mut cancel_check) {
+                        let Some((chunk_idx, dst)) =
+                            queue_ref.lock().ok().and_then(|mut q| q.next())
+                        else {
+                            break;
+                        };
+                        let len = dst.len();
+                        work(chunk_idx, dst);
+                        let done = {
+                            let mut st = coord_ref.0.lock().unwrap_or_else(|e| e.into_inner());
+                            st.completed += len;
+                            st.completed as u64
+                        };
+                        if check_stop(&mut cancel_check) {
+                            break;
+                        }
+                        if let Some(cb) = on_progress.as_mut()
+                            && done < total
+                            && done > last_done
+                        {
+                            let now = Instant::now();
+                            if last_reported
+                                .is_none_or(|prev| now.duration_since(prev) >= min_interval)
+                            {
+                                last_done = done;
+                                last_reported = Some(now);
+                                cb(done, total);
+                            }
+                        }
+                    }
+                } else {
+                    loop {
+                        if check_stop(&mut cancel_check) {
+                            break;
+                        }
+                        let (done, active) = {
+                            let st = coord_ref.0.lock().unwrap_or_else(|e| e.into_inner());
+                            (st.completed as u64, st.active_workers)
+                        };
+                        let mut wait_limit: Option<Duration> = None;
+                        if let Some(cb) = on_progress.as_mut()
+                            && done < total
+                            && done > last_done
+                        {
+                            let now = Instant::now();
+                            match last_reported {
+                                Some(prev) if now.duration_since(prev) < min_interval => {
+                                    wait_limit = Some(min_interval - now.duration_since(prev));
+                                }
+                                _ => {
+                                    last_done = done;
+                                    last_reported = Some(now);
+                                    cb(done, total);
+                                    if check_stop(&mut cancel_check) {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if active == 0 {
+                            break;
+                        }
+                        let timeout = match (wait_limit, cancel_check.is_some()) {
+                            (Some(w), true) => Some(w.min(poll_interval)),
+                            (Some(w), false) => Some(w),
+                            (None, true) => Some(poll_interval),
+                            (None, false) => None,
+                        };
+                        let mut st = coord_ref.0.lock().unwrap_or_else(|e| e.into_inner());
+                        let wake_now = |st: &CoordinatorState| {
+                            st.completed as u64 > done || st.active_workers == 0 || should_stop()
+                        };
+                        if !wake_now(&st) {
+                            st = match timeout {
+                                Some(dur) => coord_ref
+                                    .1
+                                    .wait_timeout_while(st, dur, |st| !wake_now(st))
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .0,
+                                None => coord_ref
+                                    .1
+                                    .wait_while(st, |st| !wake_now(st))
+                                    .unwrap_or_else(|e| e.into_inner()),
+                            };
+                        }
+                        drop(st);
+                    }
+                }
+
+                caller_guard.1 = false;
+            });
+
+            coord.0.lock().unwrap_or_else(|e| e.into_inner()).completed
+        };
+
+        if should_stop() || done_count < count {
             return Err(Error::Cancelled);
         }
     }
 
-    let out = finalize(items);
-    if is_cancelled() {
-        return Err(Error::Cancelled);
-    }
-    if let Some(cb) = on_progress.as_mut()
-        && last_done < total
-    {
-        cb(total, total);
-    }
-    if is_cancelled() {
-        return Err(Error::Cancelled);
-    }
-    Ok(out)
+    Ok(FinalProgress {
+        total,
+        last_done,
+        cancel,
+        cancel_check,
+        on_progress,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
-    use std::sync::{Condvar, MutexGuard};
+    use std::sync::MutexGuard;
 
     use super::*;
 
@@ -301,7 +552,17 @@ mod tests {
     where
         F: Fn(usize, &mut [usize]) + Sync,
     {
-        run_parallel_chunks_with_interval(count, 0usize, chunk_size, options, min_interval, work, |v| v)
+        let mut items = vec![0usize; count];
+        let progress = par_fill_chunks_with_intervals(
+            &mut items,
+            chunk_size,
+            options,
+            min_interval,
+            DEFAULT_PROGRESS_INTERVAL,
+            work,
+        )?;
+        progress.finish()?;
+        Ok(items)
     }
 
     fn wait_while<T>(
@@ -349,9 +610,9 @@ mod tests {
         let in_flight = AtomicUsize::new(0);
         let max_in_flight = AtomicUsize::new(0);
 
-        let items = run_parallel_chunks(
-            6,
-            0usize,
+        let mut items = vec![0usize; 6];
+        par_fill_chunks(
+            &mut items,
             1,
             KeygenOptions::new().with_threads(nz(2)),
             |idx, dst| {
@@ -366,8 +627,9 @@ mod tests {
                 dst[0] = idx + 1;
                 in_flight.fetch_sub(1, Ordering::AcqRel);
             },
-            |v| v,
         )
+        .unwrap()
+        .finish()
         .unwrap();
 
         assert_eq!(items, vec![1, 2, 3, 4, 5, 6]);
@@ -594,7 +856,6 @@ mod tests {
 
     #[test]
     fn progress_panic_aborts_background_workers() {
-        let caller = std::thread::current().id();
         let sync = (Mutex::new(false), Condvar::new());
         let processed = AtomicUsize::new(0);
 
@@ -605,8 +866,8 @@ mod tests {
                     let _signal = SignalOnDrop(&sync);
                     panic!("progress callback boom");
                 });
-            let _ = run_with_interval(100, 1, opts, Duration::ZERO, |_, dst| {
-                if std::thread::current().id() != caller {
+            let _ = run_with_interval(100, 1, opts, Duration::ZERO, |idx, dst| {
+                if idx > 0 {
                     drop(wait_while(&sync, |done| !*done));
                     std::thread::sleep(Duration::from_millis(5));
                 }
@@ -616,5 +877,91 @@ mod tests {
         }));
         assert!(res.is_err());
         assert!(processed.load(Ordering::Acquire) < 50);
+    }
+
+    #[test]
+    fn progress_does_not_stall_behind_slow_worker() {
+        let caller = std::thread::current().id();
+        let sync = (Mutex::new(false), Condvar::new());
+        let mut events = Vec::new();
+
+        let opts = KeygenOptions::new()
+            .with_threads(nz(2))
+            .with_progress(|done, total| {
+                assert_eq!(std::thread::current().id(), caller);
+                events.push((done, total));
+                if done >= 1 {
+                    *sync.0.lock().unwrap() = true;
+                    sync.1.notify_all();
+                }
+            });
+
+        // Chunk 0 blocks until the calling thread receives a progress update from the sibling
+        // worker completing chunk 1+; would deadlock if the calling thread ran worker 0.
+        let items = run_with_interval(8, 1, opts, Duration::ZERO, |idx, dst| {
+            if idx == 0 {
+                let guard = wait_while(&sync, |notified| !*notified);
+                assert!(*guard);
+            }
+            dst[0] = idx + 1;
+        })
+        .unwrap();
+
+        assert_eq!(items, (1..=8).collect::<Vec<_>>());
+        assert!(events.len() >= 2, "expected intermediate + final progress: {events:?}");
+        assert_eq!(events.last().copied(), Some((8, 8)));
+    }
+
+    #[test]
+    fn cancel_check_polls_during_slow_chunk() {
+        let caller = std::thread::current().id();
+        for threads in [1usize, 2] {
+            let sync = (Mutex::new((false, false)), Condvar::new());
+            let processed = AtomicUsize::new(0);
+            let mut polls = 0usize;
+
+            let opts = KeygenOptions::new()
+                .with_threads(nz(threads))
+                .with_cancel_check(|| {
+                    assert_eq!(std::thread::current().id(), caller);
+                    polls += 1;
+                    let mut st = sync.0.lock().unwrap();
+                    if st.0 {
+                        // Release the blocked chunk once a poll fires while it is in flight.
+                        st.1 = true;
+                        sync.1.notify_all();
+                        return true;
+                    }
+                    false
+                });
+
+            let mut items = vec![0usize; 16];
+            let err = par_fill_chunks_with_intervals(
+                &mut items,
+                1,
+                opts,
+                DEFAULT_PROGRESS_INTERVAL,
+                Duration::from_millis(5),
+                |idx, dst| {
+                    if idx < threads {
+                        {
+                            let mut st = sync.0.lock().unwrap();
+                            st.0 = true;
+                            sync.1.notify_all();
+                        }
+                        let guard = wait_while(&sync, |st| !st.1);
+                        assert!(guard.1);
+                    }
+                    dst[0] = 1;
+                    processed.fetch_add(1, Ordering::AcqRel);
+                },
+            )
+            .err()
+            .expect("expected cancellation");
+
+            assert_eq!(err, Error::Cancelled);
+            assert!(polls >= 2, "expected periodic poll while chunk blocked");
+            assert!(processed.load(Ordering::Acquire) <= threads);
+        }
     }
 }

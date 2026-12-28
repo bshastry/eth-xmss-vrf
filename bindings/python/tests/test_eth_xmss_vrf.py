@@ -230,29 +230,37 @@ def test_from_seed_threads_parity_and_validation(
         cls.from_seed(*positional_args)  # type: ignore[arg-type]
 
 
-def test_from_seed_respects_single_thread():
-    # Sleeping >50 ms in on_progress guarantees each chunk fires sequentially on threads=1;
-    # on multi-CPU runners, dropping threads=1 lets background workers complete chunks during
-    # the sleep (on 1-CPU runners this still passes deterministically).
+def test_from_seed_progress_survives_slow_callback():
+    # Progress callbacks run on a dedicated coordinator loop on the calling thread while compute
+    # workers stay decoupled, so a slow callback still observes strictly monotonic progress
+    # ending at (total, total) and produces the exact same key.
+    caller_tid = threading.get_ident()
+
     xmss_events: list[tuple[int, int]] = []
 
     def on_xmss(done: int, total: int) -> None:
+        assert threading.get_ident() == caller_tid
         xmss_events.append((done, total))
         if done < total:
             time.sleep(0.06)
 
-    exv.XmssSecretKey.from_seed(b"\x07" * exv.SEED_LEN, 12, threads=1, on_progress=on_xmss)
-    assert xmss_events == [(1, 4), (2, 4), (3, 4), (4, 4)]
+    xmss_key = exv.XmssSecretKey.from_seed(
+        b"\x07" * exv.SEED_LEN, 12, threads=1, on_progress=on_xmss
+    )
+    assert xmss_key.public_key == exv.XmssSecretKey.from_seed(b"\x07" * exv.SEED_LEN, 12).public_key
+    _assert_monotonic_progress(xmss_events, 4)
 
     vrf_events: list[tuple[int, int]] = []
 
     def on_vrf(done: int, total: int) -> None:
+        assert threading.get_ident() == caller_tid
         vrf_events.append((done, total))
         if done < total:
             time.sleep(0.06)
 
-    exv.VrfSecretKey.from_seed(VRF_SEED, 0, 262_143, threads=1, on_progress=on_vrf)
-    assert vrf_events == [(128, 512), (256, 512), (384, 512), (512, 512)]
+    vrf_key = exv.VrfSecretKey.from_seed(VRF_SEED, 0, 262_143, threads=1, on_progress=on_vrf)
+    assert vrf_key.public_key == exv.VrfSecretKey.from_seed(VRF_SEED, 0, 262_143).public_key
+    _assert_monotonic_progress(vrf_events, 512)
 
 
 class _DuckCancel:
@@ -302,10 +310,10 @@ def _assert_monotonic_progress(events: list[tuple[int, int]], expected_total: in
 
 
 @pytest.mark.parametrize(
-    ("scheme", "small", "medium", "totals", "invalid", "first_chunk"),
+    ("scheme", "small", "medium", "totals", "invalid"),
     [
-        ("xmss", (4,), (12,), (1, 4), (33,), (1, 4)),
-        ("vrf", (100, 199), (0, 524_287), (7, 512), (5, 4), (64, 512)),
+        ("xmss", (4,), (12,), (1, 4), (33,)),
+        ("vrf", (100, 199), (0, 524_287), (7, 512), (5, 4)),
     ],
 )
 def test_from_seed_progress_and_cancel_validation(
@@ -314,7 +322,6 @@ def test_from_seed_progress_and_cancel_validation(
     medium: tuple[int, ...],
     totals: tuple[int, int],
     invalid: tuple[int, ...],
-    first_chunk: tuple[int, int],
 ):
     caller_tid = threading.get_ident()
 
@@ -359,7 +366,9 @@ def test_from_seed_progress_and_cancel_validation(
 
     with pytest.raises(exv.KeygenCancelledError):
         _from_seed(scheme, medium, threads=1, on_progress=cancel_on_first, cancel=duck)
-    assert seen == [first_chunk]
+    assert len(seen) == 1
+    assert 0 < seen[0][0] <= totals[1]
+    assert seen[0][1] == totals[1]
 
     # Callback exception propagates directly (both mid-flight and on final callback).
     for params, threads in ((small, 1), (medium, 1), (medium, 2)):
