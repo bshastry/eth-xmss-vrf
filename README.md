@@ -74,7 +74,7 @@ dependencies {
 
 <!-- x-release-please-start-version -->
 ```nim
-requires "https://github.com/ethereum/eth-xmss-vrf?subdir=bindings/nim#v0.3.0"
+requires "https://github.com/ethereum/eth-xmss-vrf?subdir=bindings/nim#nim-v0.3.0"
 ```
 <!-- x-release-please-end -->
 

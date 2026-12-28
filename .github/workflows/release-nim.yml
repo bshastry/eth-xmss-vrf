@@ -148,22 +148,59 @@ jobs:
         run: sh bindings/nim/scripts/consumer-smoke.sh nim-package "$VERSION"
 
   attach:
-    name: Attach Nim native archives to GitHub Release
+    name: Attach Nim native archives and publish pinned nim-v tag
     needs: [stage, smoke-test]
     if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 1
+
       - uses: actions/download-artifact@v4
         with:
           name: nim-package
           path: nim-package
 
-      - name: Upload native archives to GitHub Release
+      - name: Verify staged SHA256SUMS and check tag immutability
+        env:
+          TAG: ${{ inputs.ref || github.ref_name }}
+        run: |
+          set -euo pipefail
+          (cd nim-package && sha256sum -c SHA256SUMS)
+          nim_tag="nim-${TAG}"
+          if [ -n "$(git ls-remote --tags origin "refs/tags/${nim_tag}")" ]; then
+            echo "ERROR: tag '${nim_tag}' already exists; refusing to overwrite release tag" >&2
+            exit 1
+          fi
+
+      - name: Upload immutable native archives and SHA256SUMS to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.ref || github.ref_name }}
         run: |
           set -euo pipefail
-          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" nim-package/eth-xmss-vrf-native-*.a --clobber
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" \
+            nim-package/eth-xmss-vrf-native-*.a \
+            nim-package/SHA256SUMS
+
+      - name: Publish immutable nim-v tag with pinned SHA-256 checksums
+        env:
+          TAG: ${{ inputs.ref || github.ref_name }}
+        run: |
+          set -euo pipefail
+          nim_tag="nim-${TAG}"
+          sh bindings/nim/scripts/pin-checksums.sh nim-package/SHA256SUMS bindings/nim/eth_xmss_vrf/abi.nim
+          changed=$(git diff --name-only)
+          if [ "$changed" != "bindings/nim/eth_xmss_vrf/abi.nim" ]; then
+            echo "ERROR: unexpected modified files while pinning checksums: $changed" >&2
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore(nim): pin native archive SHA-256 checksums for ${TAG}" -- bindings/nim/eth_xmss_vrf/abi.nim
+          git tag -a "${nim_tag}" -m "Nim bindings for ${TAG} with pinned native archive SHA-256 checksums"
+          git push origin "refs/tags/${nim_tag}"

@@ -11,7 +11,7 @@ your `.nimble` file:
 
 <!-- x-release-please-start-version -->
 ```nim
-requires "https://github.com/ethereum/eth-xmss-vrf?subdir=bindings/nim#v0.3.0"
+requires "https://github.com/ethereum/eth-xmss-vrf?subdir=bindings/nim#nim-v0.3.0"
 ```
 <!-- x-release-please-end -->
 
@@ -19,21 +19,25 @@ Or install directly with Nimble:
 
 <!-- x-release-please-start-version -->
 ```sh
-nimble install "https://github.com/ethereum/eth-xmss-vrf?subdir=bindings/nim#v0.3.0"
+nimble install "https://github.com/ethereum/eth-xmss-vrf?subdir=bindings/nim#nim-v0.3.0"
 ```
 <!-- x-release-please-end -->
 
-On first compile, `eth_xmss_vrf/abi.nim` automatically downloads and caches the matching prebuilt
-static archive (`eth-xmss-vrf-native-<target>.a`) from the release's GitHub Release for Linux
+On first compile, `eth_xmss_vrf/abi.nim` automatically downloads the matching prebuilt static
+archive (`eth-xmss-vrf-native-<target>.a`) over HTTPS from the release's GitHub Release for Linux
 (`x86_64-linux-gnu`, `aarch64-linux-gnu`), macOS (`universal-macos`), and Windows MinGW
-(`x86_64-windows-gnu`) — no Rust toolchain is required. On Linux, `abi.nim` automatically passes
-`-Wl,--no-relax` to the linker so the formally verified assembly bytes are preserved.
+(`x86_64-windows-gnu`) — no Rust toolchain is required. Each `nim-v<version>` release tag embeds
+the pinned per-target SHA-256 digests in `abi.nim`, which are verified before caching and on every
+subsequent build before linking. On Linux, `abi.nim` automatically passes `-Wl,--no-relax` to the
+linker so the formally verified assembly bytes are preserved.
 
 ### Offline builds and custom native archives
 
 - Pass `-d:ethXmssVrfNativeDir=/path/to/dir` (a directory containing `libeth_xmss_vrf_native.a`)
   for offline/read-only environments, custom targets, or locally built archives.
-- Pass `-d:ethXmssVrfNativeUrl=https://...` to override the download base URL.
+- Pass `-d:ethXmssVrfNativeUrl=https://...` to override the download base URL (non-HTTPS URLs
+  require `-d:ethXmssVrfAllowInsecureUrl`), and `-d:ethXmssVrfNativeSha256=<64-hex>` to override
+  the expected archive SHA-256 digest.
 
 ## Example
 
