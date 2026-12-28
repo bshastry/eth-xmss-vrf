@@ -150,6 +150,7 @@ pub(crate) struct ProgressReporter<'a> {
     last_reported: Option<Instant>,
     last_done: u64,
     total: u64,
+    unit_scale: u64,
 }
 
 impl<'a> ProgressReporter<'a> {
@@ -164,7 +165,14 @@ impl<'a> ProgressReporter<'a> {
             last_reported: None,
             last_done: 0,
             total,
+            unit_scale: 1,
         }
+    }
+
+    /// Sets the number of internal work items that correspond to one reported progress unit.
+    pub(crate) fn set_unit_scale(&mut self, scale: u64) {
+        debug_assert!(scale > 0);
+        self.unit_scale = scale.max(1);
     }
 
     /// Reports cumulative intermediate `done` progress (`done < total`) if it advanced and the
@@ -176,6 +184,7 @@ impl<'a> ProgressReporter<'a> {
         let Some(cb) = self.callback.as_mut() else {
             return;
         };
+        let done = done / self.unit_scale;
         if done >= self.total || done <= self.last_done {
             return;
         }
@@ -743,5 +752,22 @@ mod tests {
             "background workers were not aborted promptly on unwind: processed={}",
             processed.load(Ordering::Acquire)
         );
+    }
+
+    #[test]
+    fn progress_unit_scale_maps_sub_units_monotonically() {
+        let events = std::cell::RefCell::new(Vec::new());
+        let mut reporter = ProgressReporter::with_interval(
+            Some(Box::new(|d, t| events.borrow_mut().push((d, t)))),
+            4,
+            Duration::ZERO,
+        );
+        reporter.set_unit_scale(4);
+        for raw_done in 1..=16u64 {
+            reporter.report(raw_done);
+        }
+        assert_eq!(*events.borrow(), vec![(1, 4), (2, 4), (3, 4)]);
+        reporter.finish_and_check(None).unwrap();
+        assert_eq!(*events.borrow(), vec![(1, 4), (2, 4), (3, 4), (4, 4)]);
     }
 }

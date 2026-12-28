@@ -1,17 +1,19 @@
 //! Signing (`Sign`): `PRF_msg`, WOTS+C randomizer grinding, and Merkle authentication paths
 //! (requires `std`).
 
+use zeroize::Zeroizing;
+
 use super::keygen::{
-    CACHED_LEVEL, SecretKey, SkPrf, Tree, above, node_or_surrogate, subtree, wots_secrets,
+    CACHED_LEVEL, SecretKey, SkPrf, Tree, above, node_or_surrogate, subtree_path, wots_secrets,
 };
-use super::primitives::{DIGEST_INPUT_LEN, FRAME, chain, codeword, digest_input, truncate};
+use super::primitives::{DIGEST_INPUT_LEN, FRAME, digest_input, digits, truncate};
 use super::verify::Signature;
 use super::{
     Digest, LEAF_INDEX_SIZE, LOG_LIFETIME, LeafIndex, MAX_RANDOMIZER_TRIALS, MESSAGE_LEN, Message,
     N, PUBLIC_PARAM_LEN, PublicParam, RANDOMIZER_LEN, Randomizer, Seed, V,
 };
 use crate::Error;
-use crate::keccak::{OUT_LEN, hash_many, hash_parts, wipe};
+use crate::keccak::{hash_parts, wots_open_batched, xmss_grind_randomizer};
 
 impl SecretKey {
     /// Signs `message` deterministically at `leaf_index`. Never sign two different messages at the
@@ -80,7 +82,8 @@ fn first_randomizer(
 }
 const _: () = assert!(32 + PUBLIC_PARAM_LEN + FRAME.len() + MESSAGE_LEN + LEAF_INDEX_SIZE == 116);
 
-/// Candidate randomizers hashed per SIMD batch while grinding.
+/// Candidate randomizers hashed per SIMD batch while grinding (retained for tests).
+#[cfg(test)]
 const GRIND_BATCH: usize = 64;
 
 /// Finds the smallest `c < MAX_RANDOMIZER_TRIALS` such that `base + c` produces a valid codeword.
@@ -88,28 +91,10 @@ fn least_trial(
     template: &[u8; DIGEST_INPUT_LEN],
     base: &Randomizer,
 ) -> Option<(u64, [u8; V])> {
-    let mut batch_inputs = [*template; GRIND_BATCH];
-    let mut batch_digests = [[0u8; OUT_LEN]; GRIND_BATCH];
-
-    let mut first = 0u64;
-    while first < MAX_RANDOMIZER_TRIALS {
-        let count = (MAX_RANDOMIZER_TRIALS - first).min(GRIND_BATCH as u64) as usize;
-        for (i, input) in batch_inputs[..count].iter_mut().enumerate() {
-            input[..RANDOMIZER_LEN].copy_from_slice(&randomizer_plus(base, first + i as u64));
-        }
-        hash_many(
-            batch_inputs[..count].as_flattened(),
-            DIGEST_INPUT_LEN,
-            batch_digests[..count].as_flattened_mut(),
-        );
-        for (i, digest) in batch_digests[..count].iter().enumerate() {
-            if let Some(x) = codeword(digest) {
-                return Some((first + i as u64, x));
-            }
-        }
-        first += count as u64;
-    }
-    None
+    let base_hi = u32::from_be_bytes(base[..4].try_into().unwrap());
+    let base_lo = u128::from_be_bytes(base[4..].try_into().unwrap());
+    let (c, digest) = xmss_grind_randomizer(template, base_hi, base_lo, MAX_RANDOMIZER_TRIALS)?;
+    Some((c, digits(&digest)))
 }
 
 /// Adds `offset` to the 160-bit big-endian randomizer `base` modulo `2^160`.
@@ -133,13 +118,10 @@ fn wots_open(
     leaf_index: LeafIndex,
     digits: &[u8; V],
 ) -> [Digest; V] {
-    let mut chain_starts = [[0u8; N]; V];
-    wots_secrets(pp, seed, leaf_index, &mut chain_starts);
-    let opened = core::array::from_fn(|i| {
-        chain(pp, leaf_index, i, 0..usize::from(digits[i]), chain_starts[i])
-    });
-    wipe(&mut chain_starts);
-    opened
+    let mut values = Zeroizing::new([[0u8; N]; V]);
+    wots_secrets(pp, seed, leaf_index, &mut values);
+    wots_open_batched(pp, leaf_index, digits, &mut values);
+    *values
 }
 
 // ---------------------------------------------------------------------------
@@ -154,27 +136,30 @@ impl Tree {
         seed: &Seed,
         leaf: LeafIndex,
     ) -> [Digest; LOG_LIFETIME] {
-        let lower = subtree(pp, seed, self.log_lifetime, leaf);
+        let lower = subtree_path(pp, seed, self.log_lifetime, leaf);
         core::array::from_fn(|level| {
-            let sibling_index = above(leaf, level) ^ 1;
-            let (nodes, first) = if level < CACHED_LEVEL {
-                (
-                    &lower[level],
-                    above(leaf, CACHED_LEVEL) << (CACHED_LEVEL - level),
-                )
+            if level < CACHED_LEVEL {
+                lower[level]
             } else {
-                (&self.upper[level - CACHED_LEVEL], 0)
-            };
-            node_or_surrogate(pp, seed, nodes, first, level, sibling_index)
+                let sibling_index = above(leaf, level) ^ 1;
+                node_or_surrogate(
+                    pp,
+                    seed,
+                    &self.upper[level - CACHED_LEVEL],
+                    0,
+                    level,
+                    sibling_index,
+                )
+            }
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::keygen::key_values;
+    use super::super::keygen::{key_values, subtree};
     use super::super::primitives::{
-        adrs, chain_step, digits, message_digest, node, wots_pk,
+        adrs, chain, chain_step, codeword, digits, message_digest, node, wots_pk,
     };
     use super::super::verify::{
         PublicKey, chain_ends, compute_root,

@@ -19,5 +19,11 @@ pub(crate) const RATE: usize = 136;
 
 #[cfg(not(feature = "std"))]
 pub(crate) use scalar::{hash, hash_parts, shake256};
+#[cfg(all(feature = "std", test))]
+pub(crate) use simd::hash_many;
 #[cfg(feature = "std")]
-pub(crate) use simd::{hash, hash_many, hash_parts, shake256, shake256_many, wipe};
+pub(crate) use simd::{
+    hash, hash_parts, shake256, shake256_many, vrf_batch_subtrees, vrf_hash_leaves, vrf_hash_nodes,
+    vrf_secret_batch_single, wipe, wots_leaves_fused, wots_open_batched, xmss_grind_randomizer,
+    xmss_merkle_nodes,
+};
