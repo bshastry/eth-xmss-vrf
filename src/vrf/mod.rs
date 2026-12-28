@@ -381,7 +381,7 @@ mod proving {
         /// # Errors
         ///
         /// Fails with [`Error::InvalidVrfRange`] if `slots` is empty, or [`Error::Cancelled`] if
-        /// cancelled via [`KeygenOptions::with_cancel`].
+        /// cancelled via [`KeygenOptions::with_cancel`] or [`KeygenOptions::with_cancel_check`].
         pub fn from_seed_with_options(
             seed: &Seed,
             slots: RangeInclusive<Slot>,

@@ -213,11 +213,20 @@ def test_from_seed_threads_parity_and_validation(
             assert key.public_key == expected_pk
             assert key.cache_to_bytes() == expected_cache
 
-    for bad in (0, -1, _EvilInt(0), _EvilInt(-1), _IndexLike(0), _IndexLike(-1)):
+    for bad in (
+        0,
+        -1,
+        -(2**100),
+        _EvilInt(0),
+        _EvilInt(-1),
+        _EvilInt(-(2**100)),
+        _IndexLike(0),
+        _IndexLike(-1),
+    ):
         with pytest.raises(ValueError, match="threads must be at least 1"):
             _from_seed(scheme, small, threads=bad)
 
-    for huge in (2**100, -(2**100), _EvilInt(2**100), _EvilInt(-(2**100)), _IndexLike(2**100)):
+    for huge in (2**100, _EvilInt(2**100), _IndexLike(2**100)):
         with pytest.raises(OverflowError):
             _from_seed(scheme, small, threads=huge)
 
@@ -388,6 +397,14 @@ def test_from_seed_progress_and_cancel_validation(
         _from_seed(scheme, small, cancel=_ExplodingCancel())
     with pytest.raises(RuntimeError, match="mid-run is_set boom"):
         _from_seed(scheme, medium, threads=2, cancel=_DelayedExplodingCancel())
+    with pytest.raises(RuntimeError, match="mid-run is_set boom"):
+        _from_seed(
+            scheme,
+            medium,
+            threads=2,
+            on_progress=lambda done, total: None,
+            cancel=_DelayedExplodingCancel(),
+        )
     with pytest.raises(RuntimeError, match="getattr boom: is_set"):
         _from_seed(scheme, small, cancel=_ExplodingGetAttr())
 

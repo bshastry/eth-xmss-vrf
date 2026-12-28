@@ -1,15 +1,18 @@
 //! Python bindings for Ethereum post-quantum leanXMSS signatures and leanVRF.
 
-use std::cell::RefCell;
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Mutex;
 
 use ::eth_xmss_vrf::{CancelToken, Error, KeygenOptions, SEED_LEN, Seed, vrf, xmss};
+use pyo3::PyTypeInfo;
 use pyo3::create_exception;
-use pyo3::exceptions::{PyAttributeError, PyException, PyTypeError, PyValueError};
+use pyo3::exceptions::{
+    PyAttributeError, PyException, PyOverflowError, PyTypeError, PyValueError,
+};
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyType};
+use pyo3::types::{PyBool, PyBytes, PyInt, PyType};
 use pyo3::wrap_pyfunction;
 use zeroize::Zeroize;
 
@@ -71,24 +74,45 @@ fn fixed<const N: usize>(bytes: &[u8], name: &str) -> PyResult<[u8; N]> {
     })
 }
 
-/// Positive CPU thread count (`>= 1`, rejecting `bool` even though `bool` subclasses `int`).
+/// Positive CPU thread count (`>= 1`), rejecting `bool` even though `bool` subclasses `int`, and
+/// distinguishing negative values (`ValueError`) from `> usize::MAX` (`OverflowError`).
 struct ThreadCount(NonZeroUsize);
 
 impl<'a, 'py> FromPyObject<'a, 'py> for ThreadCount {
     type Error = PyErr;
 
     fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        let py = obj.py();
         if obj.is_instance_of::<PyBool>() {
             return Err(PyTypeError::new_err(
                 "threads must be a positive integer or None, not bool",
             ));
         }
-        let n: isize = obj.extract()?;
-        usize::try_from(n)
-            .ok()
-            .and_then(NonZeroUsize::new)
-            .map(Self)
-            .ok_or_else(|| PyValueError::new_err("threads must be at least 1"))
+        let idx = if obj.is_instance_of::<PyInt>() {
+            obj.to_owned()
+        } else {
+            py.import(intern!(py, "operator"))?
+                .getattr(intern!(py, "index"))?
+                .call1((obj,))?
+        };
+        if let Ok(n) = idx.extract::<usize>() {
+            return NonZeroUsize::new(n)
+                .map(Self)
+                .ok_or_else(|| PyValueError::new_err("threads must be at least 1, got 0"));
+        }
+        // Use base `int.__lt__` so `int` subclasses overriding `__lt__` cannot hijack sign checks.
+        let is_negative = PyInt::type_object(py)
+            .getattr(intern!(py, "__lt__"))?
+            .call1((&idx, 0))?
+            .is_truthy()?;
+        if is_negative {
+            Err(PyValueError::new_err("threads must be at least 1"))
+        } else {
+            Err(PyOverflowError::new_err(format!(
+                "threads exceeds maximum supported value ({})",
+                usize::MAX
+            )))
+        }
     }
 }
 
@@ -156,48 +180,49 @@ where
     T: Send,
     F: FnOnce(KeygenOptions<'_>) -> Result<T, Error> + Send,
 {
-    check_interrupted(py, cancel.as_ref())?;
+    let token = CancelToken::new();
+    // Keep Python handles and captured `PyErr` outside `native(...)` so they always drop
+    // synchronously while holding the GIL (including on panic unwinds).
+    let py_err: Mutex<Option<PyErr>> = Mutex::new(None);
+    let cancel_ref = cancel.as_ref();
+    let on_progress_ref = on_progress.as_ref();
+    let py_err_ref = &py_err;
 
-    let (result, py_err) = native(py, move || {
-        let token = CancelToken::new();
-        let py_err: RefCell<Option<PyErr>> = RefCell::new(None);
+    let result = native(py, || {
         let mut options = KeygenOptions::new().with_cancel(token.clone());
         if let Some(ThreadCount(threads)) = threads {
             options = options.with_threads(threads);
         }
-        let py_err_ref = &py_err;
-        let cancel_ref = cancel.as_ref();
         options = options.with_cancel_check(move || {
-            if py_err_ref.borrow().is_some() {
+            if py_err_ref.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
                 return true;
             }
             if let Err(err) = Python::attach(|py| check_interrupted(py, cancel_ref)) {
-                *py_err_ref.borrow_mut() = Some(err);
+                *py_err_ref.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
                 return true;
             }
             false
         });
-        if let Some(ProgressCallback(cb)) = on_progress.as_ref() {
+        if let Some(ProgressCallback(cb)) = on_progress_ref {
             let token_cb = token.clone();
             options = options.with_progress(move |done, total| {
-                if py_err_ref.borrow().is_some() {
+                if py_err_ref.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
                     return;
                 }
                 if let Err(err) = Python::attach(|py| cb.bind(py).call1((done, total)).map(|_| ()))
                 {
-                    *py_err_ref.borrow_mut() = Some(err);
+                    *py_err_ref.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
                     token_cb.cancel();
                 }
             });
         }
-        let res = work(options);
-        (res, py_err.into_inner())
-    })?;
+        work(options)
+    });
 
-    if let Some(err) = py_err {
+    if let Some(err) = py_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
         return Err(err);
     }
-    result.map_err(api_error)
+    result?.map_err(api_error)
 }
 
 /// A stateful leanXMSS secret key.

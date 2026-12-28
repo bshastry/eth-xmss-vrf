@@ -61,7 +61,8 @@ pub enum Error {
         slot: u64,
     },
 
-    /// Key generation was cancelled via [`crate::CancelToken`].
+    /// Key generation was cancelled via [`crate::CancelToken`] or
+    /// [`crate::KeygenOptions::with_cancel_check`].
     #[cfg(feature = "std")]
     Cancelled,
 

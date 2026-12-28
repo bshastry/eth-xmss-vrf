@@ -114,15 +114,16 @@ impl SecretKey {
     /// # Errors
     ///
     /// Fails with [`Error::InvalidLogLifetime`] when `log_lifetime > 32`, or [`Error::Cancelled`]
-    /// if cancelled via [`KeygenOptions::with_cancel`].
+    /// if cancelled via [`KeygenOptions::with_cancel`] or [`KeygenOptions::with_cancel_check`].
     pub fn from_seed_with_options(
         seed: &Seed,
         log_lifetime: u32,
-        options: KeygenOptions<'_>,
+        mut options: KeygenOptions<'_>,
     ) -> Result<Self, Error> {
         let Some(leaves) = leaf_range(log_lifetime) else {
             return Err(Error::InvalidLogLifetime { log_lifetime });
         };
+        options.check_cancelled()?;
         let (public_param, sk_prf) = key_values(seed, &leaves);
         let tree = Tree::build(&public_param, seed, log_lifetime, options)?;
         Ok(Self::from_tree(seed, public_param, sk_prf, tree))
