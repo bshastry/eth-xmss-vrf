@@ -27,243 +27,15 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  prepare:
-    name: Resolve and validate ref
-    runs-on: ubuntu-latest
-    outputs:
-      sha: ${{ steps.resolve.outputs.sha }}
-      tag: ${{ steps.resolve.outputs.tag }}
-      pkg_version: ${{ steps.resolve.outputs.pkg_version }}
-    steps:
-      - name: Validate release ref format
-        id: precheck
-        env:
-          INPUT_REF: ${{ inputs.ref }}
-          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
-        run: |
-          set -euo pipefail
-          target_ref="${INPUT_REF:-$GITHUB_REF}"
-          if [ "$DRY_RUN" = "true" ]; then
-            echo "checkout_ref=$target_ref" >> "$GITHUB_OUTPUT"
-            echo "tag=" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          case "$target_ref" in
-            refs/tags/*)
-              tag="${target_ref#refs/tags/}"
-              ;;
-            refs/*)
-              echo "ERROR: publishing to PyPI requires a v* release tag, got '$target_ref'" >&2
-              exit 1
-              ;;
-            *)
-              tag="$target_ref"
-              ;;
-          esac
-          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc|dev)(\.?[0-9]+)?)?$ ]]; then
-            echo "ERROR: publishing to PyPI requires a PEP 440-compatible v* release tag (e.g. v0.3.0), got '$tag'" >&2
-            exit 1
-          fi
-          if [ "$GITHUB_REF" != "refs/tags/$tag" ]; then
-            echo "ERROR: publishing to PyPI must run on 'refs/tags/${tag}' (got GITHUB_REF='${GITHUB_REF}') so OIDC/PEP 740 provenance matches the release tag; dispatch with --ref '${tag}'" >&2
-            exit 1
-          fi
-          echo "checkout_ref=refs/tags/$tag" >> "$GITHUB_OUTPUT"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ steps.precheck.outputs.checkout_ref }}
-
-      - name: Pin commit SHA and verify release tag
-        id: resolve
-        env:
-          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
-          TAG: ${{ steps.precheck.outputs.tag }}
-        run: |
-          set -euo pipefail
-          sha=$(git rev-parse HEAD)
-          pkg_version=$(python3 -c '
-          import tomllib
-          with open("bindings/python/Cargo.toml", "rb") as f:
-              ver = tomllib.load(f)["package"].get("version")
-          if isinstance(ver, dict) and ver.get("workspace"):
-              with open("bindings/Cargo.toml", "rb") as f:
-                  ver = tomllib.load(f)["workspace"]["package"]["version"]
-          assert isinstance(ver, str) and ver, f"invalid package version: {ver!r}"
-          print(ver)
-          ')
-          if [ "$DRY_RUN" != "true" ]; then
-            remote_refs=$(git ls-remote --tags origin "refs/tags/${TAG}" "refs/tags/${TAG}^{}")
-            peeled_sha=$(awk -v r="refs/tags/${TAG}^{}" '$2 == r { print $1 }' <<< "$remote_refs")
-            direct_sha=$(awk -v r="refs/tags/${TAG}" '$2 == r { print $1 }' <<< "$remote_refs")
-            tag_sha="${peeled_sha:-$direct_sha}"
-            if [ -z "$tag_sha" ]; then
-              echo "ERROR: git tag 'refs/tags/${TAG}' does not exist on origin" >&2
-              exit 1
-            fi
-            if [ "$sha" != "$tag_sha" ] || [ "$tag_sha" != "$GITHUB_SHA" ]; then
-              echo "ERROR: commit mismatch for 'refs/tags/${TAG}': checkout='$sha' origin='$tag_sha' GITHUB_SHA='$GITHUB_SHA'" >&2
-              exit 1
-            fi
-            if [ "$TAG" != "v${pkg_version}" ]; then
-              echo "ERROR: release tag '${TAG}' does not match bindings/python version 'v${pkg_version}'" >&2
-              exit 1
-            fi
-          fi
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "pkg_version=$pkg_version" >> "$GITHUB_OUTPUT"
-          echo "Resolved commit SHA: $sha (pkg_version: $pkg_version, tag: ${TAG:-<dry-run>})"
-
   build:
-    name: Build wheel (${{ matrix.name }})
-    needs: prepare
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: linux-x86_64
-            os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            manylinux: "2_28"
-          - name: linux-aarch64
-            os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            manylinux: "2_28"
-          - name: macos-aarch64
-            os: macos-latest
-            target: aarch64-apple-darwin
-          - name: macos-x86_64
-            os: macos-15-intel
-            target: x86_64-apple-darwin
-          - name: windows-x86_64
-            os: windows-latest
-            target: x86_64-pc-windows-msvc
-          - name: windows-aarch64
-            os: windows-11-arm
-            target: aarch64-pc-windows-msvc
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.prepare.outputs.sha }}
-
-      - name: Set up Rust toolchain (macOS / Windows)
-        if: runner.os != 'Linux'
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: Build abi3 wheel with maturin
-        uses: PyO3/maturin-action@v1
-        with:
-          working-directory: bindings/python
-          command: build
-          target: ${{ matrix.target }}
-          manylinux: ${{ matrix.manylinux }}
-          rustup-components: ${{ runner.os == 'Linux' && 'llvm-tools' || '' }}
-          before-script-linux: dnf install -y clang
-          args: --release --out dist
-
-      - name: Set up Python for wheel smoke test
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-
-      - name: Smoke-test built wheel
-        shell: bash
-        run: |
-          set -euo pipefail
-          python -m venv .wheel-test-venv
-          if [ -x .wheel-test-venv/bin/python ]; then
-            py=.wheel-test-venv/bin/python
-          else
-            py=.wheel-test-venv/Scripts/python.exe
-          fi
-          "$py" -m pip install --upgrade pip pytest
-          "$py" -m pip install --force-reinstall bindings/python/dist/*.whl
-          "$py" -m pytest -v bindings/python/tests/
-
-      - name: Upload wheel artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: wheel-${{ matrix.name }}
-          path: bindings/python/dist/*.whl
-          if-no-files-found: error
-          retention-days: 7
-
-  verify-linux-wheels:
-    name: Verify wheels and Linux ELFs (Lean 4)
-    needs: [prepare, build]
-    # Only use the ethereum org's large self-hosted runner for trusted non-dry-run release tags on
-    # this repository (already verified against `refs/tags/v*` in `prepare`). Route dry runs and
-    # forks to `ubuntu-latest` so untrusted PR refs never execute on self-hosted runners.
-    runs-on: ${{ github.repository == 'ethereum/eth-xmss-vrf' && !(github.event_name == 'workflow_dispatch' && inputs.dry_run) && fromJSON('["self-hosted-ghr", "size-gigachungus-x64"]') || 'ubuntu-latest' }}
-    timeout-minutes: 30
-    outputs:
-      wheel_manifest: ${{ steps.verify_wheels.outputs.wheel_manifest }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.prepare.outputs.sha }}
-          persist-credentials: false
-
-      - name: Download all built wheels
-        uses: actions/download-artifact@v4
-        with:
-          pattern: wheel-*
-          merge-multiple: false
-          path: staged-wheels
-
-      - name: Validate all wheels, hash artifacts, and unpack Linux .so files
-        id: verify_wheels
-        env:
-          PKG_VERSION: ${{ needs.prepare.outputs.pkg_version }}
-        run: |
-          set -euo pipefail
-          python3 .github/scripts/python_release.py verify-wheels \
-            --package eth-xmss-vrf \
-            --artifact-prefix wheel \
-            --pkg-version "$PKG_VERSION" \
-            --stage-root staged-wheels \
-            --unpack-linux-so
-
-      - name: Ensure clang and bubblewrap are available
-        run: |
-          set -euo pipefail
-          if ! command -v clang >/dev/null || ! command -v bwrap >/dev/null; then
-            sudo -n apt-get update
-            sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends clang bubblewrap
-          fi
-          if ! bwrap --ro-bind / / --unshare-all --die-with-parent --new-session -- true 2>/dev/null; then
-            bwrap_bin=$(readlink -f "$(command -v bwrap)")
-            printf 'abi <abi/4.0>,\ninclude <tunables/global>\nprofile bwrap %s flags=(unconfined) {\n  userns,\n}\n' "$bwrap_bin" \
-              | sudo -n tee /etc/apparmor.d/bwrap >/dev/null
-            sudo -n apparmor_parser -r /etc/apparmor.d/bwrap
-          fi
-          bwrap --ro-bind / / --unshare-all --die-with-parent --new-session -- true
-
-      - name: Install elan
-        run: |
-          curl -sSfL --retry 3 --retry-delay 2 https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-
-      - name: Verify unpacked Linux wheel ELFs with Lean 4
-        env:
-          X64_SO: ${{ steps.verify_wheels.outputs.x86_64_so }}
-          ARM_SO: ${{ steps.verify_wheels.outputs.aarch64_so }}
-        run: |
-          set -euo pipefail
-          ./formal/scripts/check.sh \
-            --x64-so "$X64_SO" \
-            --arm-so "$ARM_SO" \
-            --require-linked-elf \
-            --clean-cache
+    uses: ./.github/workflows/release-python-build.yml
+    with:
+      ref: ${{ inputs.ref || github.ref }}
+      dry_run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
 
   publish:
     name: Publish to PyPI
-    needs: [prepare, build, verify-linux-wheels]
+    needs: build
     if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
     runs-on: ubuntu-latest
     environment:
@@ -275,7 +47,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.prepare.outputs.sha }}
+          ref: ${{ needs.build.outputs.sha }}
           persist-credentials: false
           sparse-checkout: .github/scripts
 
@@ -289,10 +61,10 @@ jobs:
       - name: Re-verify release tag and stage verified wheels
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.prepare.outputs.tag }}
-          BUILT_SHA: ${{ needs.prepare.outputs.sha }}
-          PKG_VERSION: ${{ needs.prepare.outputs.pkg_version }}
-          WHEEL_MANIFEST: ${{ needs.verify-linux-wheels.outputs.wheel_manifest }}
+          TAG: ${{ needs.build.outputs.tag }}
+          BUILT_SHA: ${{ needs.build.outputs.sha }}
+          PKG_VERSION: ${{ needs.build.outputs.pkg_version }}
+          WHEEL_MANIFEST: ${{ needs.build.outputs.wheel_manifest }}
         run: |
           set -euo pipefail
           python3 .github/scripts/python_release.py stage-publish \
