@@ -1,16 +1,25 @@
 #!/bin/sh
 # Smoke-test the Nim package as an external Nimble dependency with NO Rust toolchain: a fresh
 # Nimble package requires bindings/nim at tag nim-vVERSION (redirected to a local git archive with
-# SHA256SUMS pinned into abi.nim), its first build downloads and SHA-256-verifies the archive from
-# NATIVE_DIR via -d:ethXmssVrfNativeUrl, runs XMSS + VRF (positive + negative) under both --mm:orc
-# and --mm:refc, proves the second build re-verifies and reuses the cached archive without
-# re-downloading, and verifies fail-closed rejection of tampered downloads, tampered caches,
-# unpinned refs, and non-HTTPS URLs.
+# eth-xmss-vrf-native-SHA256SUMS pinned into abi.nim), its first build downloads and SHA-256-verifies
+# the archive from NATIVE_DIR via -d:ethXmssVrfNativeUrl, runs XMSS + VRF (positive + negative)
+# under both --mm:orc and --mm:refc, proves the second build re-verifies and reuses the cached
+# archive without re-downloading, and verifies fail-closed rejection of tampered downloads,
+# tampered caches, unpinned refs, and non-HTTPS URLs.
 set -eu
 
 if [ "$#" -ne 2 ]; then
     echo "usage: $0 NATIVE_DIR VERSION" >&2
     exit 64
+fi
+
+# Optionally preserve the executable that passed the second smoke test (Linux only).
+out=${ETH_XMSS_VRF_CONSUMER_OUT:-}
+if [ -n "$out" ]; then
+    case "$(uname -s):$out" in
+        Linux:/*) ;;
+        *) echo "ETH_XMSS_VRF_CONSUMER_OUT requires an absolute path on Linux" >&2; exit 64 ;;
+    esac
 fi
 
 native_dir=$(CDPATH= cd -- "$1" && pwd)
@@ -20,10 +29,28 @@ repo_dir=$(CDPATH= cd -- "$script_dir/../../.." && pwd)
 project=$(mktemp -d)
 trap 'rm -rf "$project"' EXIT
 
-if [ ! -f "$native_dir/SHA256SUMS" ]; then
-    echo "ERROR: missing $native_dir/SHA256SUMS" >&2
+sums_file="$native_dir/eth-xmss-vrf-native-SHA256SUMS"
+if [ ! -f "$sums_file" ]; then
+    echo "ERROR: missing $sums_file" >&2
     exit 1
 fi
+
+expect_fail_with() {
+    desc=$1
+    expected_msg=$2
+    shift 2
+    log="$project/neg.log"
+    if "$@" >"$log" 2>&1; then
+        echo "ERROR: $desc unexpectedly succeeded" >&2
+        cat "$log" >&2
+        exit 1
+    fi
+    if ! grep -Fq "$expected_msg" "$log"; then
+        echo "ERROR: $desc failed without expected message '$expected_msg':" >&2
+        cat "$log" >&2
+        exit 1
+    fi
+}
 
 git -c init.defaultBranch=master init -q "$project/repo"
 git -C "$repo_dir" archive HEAD bindings/nim | tar -x -C "$project/repo"
@@ -32,7 +59,7 @@ git -C "$project/repo" -c user.name=consumer -c user.email=consumer@example.com 
 git -C "$project/repo" tag "v$version"
 
 # Mirror release-nim.yml: publish nim-vVERSION with pinned SHA-256 digests in abi.nim.
-sh "$script_dir/pin-checksums.sh" "$native_dir/SHA256SUMS" "$project/repo/bindings/nim/eth_xmss_vrf/abi.nim"
+sh "$script_dir/pin-checksums.sh" "$sums_file" "$project/repo/bindings/nim/eth_xmss_vrf/abi.nim"
 git -C "$project/repo" add bindings/nim/eth_xmss_vrf/abi.nim
 git -C "$project/repo" -c user.name=consumer -c user.email=consumer@example.com commit -q -m "pin nim checksums"
 git -C "$project/repo" tag "nim-v$version"
@@ -122,20 +149,16 @@ cp "$project/nimbledir/packages_official.json" "$project/nimbledir-tampered/pack
 cp "$project/nimbledir/packages_official.json" "$project/nimbledir-unpinned/packages_official.json"
 
 # Negative 1: non-HTTPS URL without -d:ethXmssVrfAllowInsecureUrl must fail closed.
-if nimble --nimbleDir:"$tampered_nimble_dir" -y build -d:release --mm:orc --threads:on \
-    -d:ethXmssVrfNativeUrl="$native_url" >/dev/null 2>&1; then
-    echo "ERROR: non-HTTPS URL succeeded without -d:ethXmssVrfAllowInsecureUrl" >&2
-    exit 1
-fi
+expect_fail_with "non-HTTPS URL without AllowInsecureUrl" "refuses non-HTTPS" \
+    nimble --nimbleDir:"$tampered_nimble_dir" -y build -d:release --mm:orc --threads:on \
+    -d:ethXmssVrfNativeUrl="$native_url"
 
-# Negative 2: tampered archive from download URL must fail SHA-256 verification and not be cached.
-if nimble --nimbleDir:"$tampered_nimble_dir" -y build -d:release --mm:orc --threads:on \
-    -d:ethXmssVrfNativeUrl="$tampered_url" -d:ethXmssVrfAllowInsecureUrl >/dev/null 2>&1; then
-    echo "ERROR: tampered downloaded archive was accepted" >&2
-    exit 1
-fi
-if find "$project/nimbledir-tampered" -name 'libeth_xmss_vrf_native.a' | grep -q .; then
-    echo "ERROR: tampered archive was left in cache" >&2
+# Negative 2: tampered archive from download URL must fail SHA-256 verification and leave no files.
+expect_fail_with "tampered downloaded archive" "SHA-256 mismatch" \
+    nimble --nimbleDir:"$tampered_nimble_dir" -y build -d:release --mm:orc --threads:on \
+    -d:ethXmssVrfNativeUrl="$tampered_url" -d:ethXmssVrfAllowInsecureUrl
+if find "$project/nimbledir-tampered" \( -name 'libeth_xmss_vrf_native.a' -o -name '*.part.*' \) | grep -q .; then
+    echo "ERROR: tampered archive or partial temp file was left in cache" >&2
     exit 1
 fi
 
@@ -150,26 +173,27 @@ if [ -f consumer.exe ]; then ./consumer.exe; else ./consumer; fi
 # Positive 2: second build under --mm:refc with an invalid URL proves cache hit + SHA-256 re-verification.
 nimble --nimbleDir:"$nimble_dir" -y build -d:release --mm:refc --threads:on \
     -d:ethXmssVrfNativeUrl="file:///nonexistent-cache-check" -d:ethXmssVrfAllowInsecureUrl
-if [ -f consumer.exe ]; then ./consumer.exe; else ./consumer; fi
+binary=consumer
+if [ -f consumer.exe ]; then binary=consumer.exe; fi
+"./$binary"
+if [ -n "$out" ]; then
+    install -T -m 0755 "$binary" "$out"
+fi
 
-# Negative 3: tampering with the cached archive must fail closed on subsequent builds.
+# Negative 3: tampering with the cached archive must fail closed even when a valid URL is configured.
 printf 'corrupted-cache' > "$cached_archive"
 rm -f consumer consumer.exe
-if nimble --nimbleDir:"$nimble_dir" -y build -d:release --mm:orc --threads:on \
-    -d:ethXmssVrfNativeUrl="file:///nonexistent-cache-check" -d:ethXmssVrfAllowInsecureUrl >/dev/null 2>&1; then
-    echo "ERROR: tampered cached archive was accepted" >&2
-    exit 1
-fi
+expect_fail_with "tampered cached archive" "SHA-256 mismatch" \
+    nimble --nimbleDir:"$nimble_dir" -y build -d:release --mm:orc --threads:on \
+    -d:ethXmssVrfNativeUrl="$native_url" -d:ethXmssVrfAllowInsecureUrl
 
 # Negative 4: unpinned vVERSION tag without SHA-256 digests must fail closed.
 mkdir "$project/consumer-unpinned"
 cp -R "$project/consumer/src" "$project/consumer-unpinned/src"
 sed "s/#nim-v$version/#v$version/" "$project/consumer/consumer.nimble" > "$project/consumer-unpinned/consumer.nimble"
 cd "$project/consumer-unpinned"
-if nimble --nimbleDir:"$unpinned_nimble_dir" -y build -d:release --mm:orc --threads:on \
-    -d:ethXmssVrfNativeUrl="$native_url" -d:ethXmssVrfAllowInsecureUrl >/dev/null 2>&1; then
-    echo "ERROR: unpinned v$version tag downloaded an unverified archive" >&2
-    exit 1
-fi
+expect_fail_with "unpinned v$version tag" "has no pinned SHA-256" \
+    nimble --nimbleDir:"$unpinned_nimble_dir" -y build -d:release --mm:orc --threads:on \
+    -d:ethXmssVrfNativeUrl="$native_url" -d:ethXmssVrfAllowInsecureUrl
 
 echo "consumer built and verified (orc + refc + cache hit + negative SHA-256 controls) against eth_xmss_vrf nim-v$version"

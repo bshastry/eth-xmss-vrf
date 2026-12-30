@@ -13,14 +13,14 @@
 // Module layout:
 // - `primitives` (`no_std`): shared tweakable hash, FIPS 205 addressing, WOTS+C, and Merkle primitives.
 // - `verify` (`no_std`): `Verify`, `PublicKey`, and `Signature`.
+// - `fused` (`std`): safe L1-fused Keccak/SHAKE256 SIMD kernels for WOTS+C leaves and Merkle nodes.
 // - `keygen` (`std`): `KeyGen`, cached Merkle tree construction, and `SecretKey` storage/cache.
 // - `sign` (`std`): `Sign`, WOTS+C randomizer grinding, and Merkle authentication paths.
-// - `gpu` (`gpu`): optional `wgpu` accelerator for level-10 keygen subtrees.
 
-#[cfg(feature = "gpu")]
-mod gpu;
 #[cfg(feature = "std")]
-mod keygen;
+mod fused;
+#[cfg(feature = "std")]
+pub(crate) mod keygen;
 mod primitives;
 #[cfg(feature = "std")]
 mod sign;
@@ -30,7 +30,7 @@ use crate::keccak::RATE;
 use primitives::DIGEST_INPUT_LEN;
 
 #[cfg(feature = "gpu")]
-pub use gpu::GpuKeygen;
+pub use crate::GpuKeygen;
 #[cfg(feature = "std")]
 pub use keygen::SecretKey;
 pub use verify::{PublicKey, Signature, verify_bytes};

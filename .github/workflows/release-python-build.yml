@@ -1,0 +1,294 @@
+name: Build release Python wheels
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Git ref or pinned commit to build
+        required: true
+        type: string
+      dry_run:
+        description: Allow a ref other than the version tag
+        default: true
+        type: boolean
+      shared_checkers:
+        description: Use the linked-ELF checkers already built by the caller
+        default: false
+        type: boolean
+    outputs:
+      sha:
+        value: ${{ jobs.prepare.outputs.sha }}
+      tag:
+        value: ${{ jobs.prepare.outputs.tag }}
+      pkg_version:
+        value: ${{ jobs.prepare.outputs.pkg_version }}
+      wheel_manifest:
+        value: ${{ jobs.verify-linux-wheels.outputs.wheel_manifest }}
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Resolve and validate ref
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      pkg_version: ${{ steps.resolve.outputs.pkg_version }}
+    steps:
+      - name: Validate release ref format
+        id: precheck
+        env:
+          INPUT_REF: ${{ inputs.ref }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          target_ref="${INPUT_REF:-$GITHUB_REF}"
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "checkout_ref=$target_ref" >> "$GITHUB_OUTPUT"
+            echo "tag=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          case "$target_ref" in
+            refs/tags/*)
+              tag="${target_ref#refs/tags/}"
+              ;;
+            refs/*)
+              echo "ERROR: publishing to PyPI requires a v* release tag, got '$target_ref'" >&2
+              exit 1
+              ;;
+            *)
+              tag="$target_ref"
+              ;;
+          esac
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc|dev)(\.?[0-9]+)?)?$ ]]; then
+            echo "ERROR: publishing to PyPI requires a PEP 440-compatible v* release tag (e.g. v0.3.0), got '$tag'" >&2
+            exit 1
+          fi
+          if [ "$GITHUB_REF" != "refs/tags/$tag" ]; then
+            echo "ERROR: publishing to PyPI must run on 'refs/tags/${tag}' (got GITHUB_REF='${GITHUB_REF}') so OIDC/PEP 740 provenance matches the release tag; dispatch with --ref '${tag}'" >&2
+            exit 1
+          fi
+          echo "checkout_ref=refs/tags/$tag" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.precheck.outputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Pin commit SHA and verify release tag
+        id: resolve
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+          TAG: ${{ steps.precheck.outputs.tag }}
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse HEAD)
+          pkg_version=$(python3 -c '
+          import tomllib
+          with open("bindings/python/Cargo.toml", "rb") as f:
+              ver = tomllib.load(f)["package"].get("version")
+          if isinstance(ver, dict) and ver.get("workspace"):
+              with open("bindings/Cargo.toml", "rb") as f:
+                  ver = tomllib.load(f)["workspace"]["package"]["version"]
+          assert isinstance(ver, str) and ver, f"invalid package version: {ver!r}"
+          print(ver)
+          ')
+          if [ "$DRY_RUN" != "true" ]; then
+            remote_refs=$(git ls-remote --tags origin "refs/tags/${TAG}" "refs/tags/${TAG}^{}")
+            peeled_sha=$(awk -v r="refs/tags/${TAG}^{}" '$2 == r { print $1 }' <<< "$remote_refs")
+            direct_sha=$(awk -v r="refs/tags/${TAG}" '$2 == r { print $1 }' <<< "$remote_refs")
+            tag_sha="${peeled_sha:-$direct_sha}"
+            if [ -z "$tag_sha" ]; then
+              echo "ERROR: git tag 'refs/tags/${TAG}' does not exist on origin" >&2
+              exit 1
+            fi
+            if [ "$sha" != "$tag_sha" ] || [ "$tag_sha" != "$GITHUB_SHA" ]; then
+              echo "ERROR: commit mismatch for 'refs/tags/${TAG}': checkout='$sha' origin='$tag_sha' GITHUB_SHA='$GITHUB_SHA'" >&2
+              exit 1
+            fi
+            if [ "$TAG" != "v${pkg_version}" ]; then
+              echo "ERROR: release tag '${TAG}' does not match bindings/python version 'v${pkg_version}'" >&2
+              exit 1
+            fi
+          fi
+          {
+            echo "sha=$sha"
+            echo "tag=$TAG"
+            echo "pkg_version=$pkg_version"
+          } >> "$GITHUB_OUTPUT"
+          echo "Resolved commit SHA: $sha (pkg_version: $pkg_version, tag: ${TAG:-<dry-run>})"
+
+  build:
+    name: Build wheel (${{ matrix.name }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            manylinux: "2_28"
+          - name: linux-aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            manylinux: "2_28"
+          - name: macos-aarch64
+            os: macos-latest
+            target: aarch64-apple-darwin
+          - name: macos-x86_64
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - name: windows-aarch64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+
+      - name: Set up Rust toolchain (macOS / Windows)
+        if: runner.os != 'Linux'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build abi3 wheel with maturin
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: bindings/python
+          command: build
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          rustup-components: ${{ runner.os == 'Linux' && 'llvm-tools' || '' }}
+          before-script-linux: dnf install -y clang
+          args: --release --out dist
+
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.name }}
+          path: bindings/python/dist/*.whl
+          if-no-files-found: error
+          retention-days: 7
+
+  smoke-test:
+    name: Smoke-test installed wheel (${{ matrix.platform }}, Python ${{ matrix.python }})
+    needs: [prepare, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+        python: ['3.11', '3.12', '3.13', '3.14']
+        include:
+          - runner: ubuntu-latest
+            platform: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            platform: linux-aarch64
+          - runner: macos-latest
+            platform: macos-aarch64
+            python: '3.13'
+          - runner: macos-15-intel
+            platform: macos-x86_64
+            python: '3.13'
+          - runner: windows-latest
+            platform: windows-x86_64
+            python: '3.13'
+          - runner: windows-11-arm
+            platform: windows-aarch64
+            python: '3.13'
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel-${{ matrix.platform }}
+          path: dist
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install wheel in an isolated virtual environment and run runtime tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv .wheel-test-venv
+          if [ -x .wheel-test-venv/bin/python ]; then
+            py=.wheel-test-venv/bin/python
+          else
+            py=.wheel-test-venv/Scripts/python.exe
+          fi
+          "$py" -m pip install --upgrade pip pytest
+          "$py" -m pip install --no-index dist/*.whl
+          "$py" -m pytest -v bindings/python/tests/
+
+  checkers:
+    needs: prepare
+    if: ${{ !inputs.shared_checkers }}
+    uses: ./.github/workflows/release-checkers.yml
+    with:
+      ref: ${{ needs.prepare.outputs.sha }}
+      dry_run: ${{ inputs.dry_run }}
+      full_check: true
+
+  verify-linux-wheels:
+    name: Verify wheels and Linux ELFs (Lean 4)
+    needs: [prepare, build, checkers]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.build.result == 'success' && (needs.checkers.result == 'success' || (inputs.shared_checkers && needs.checkers.result == 'skipped')) }}
+    runs-on: ubuntu-latest
+    outputs:
+      wheel_manifest: ${{ steps.verify_wheels.outputs.wheel_manifest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+
+      - name: Download all built wheels
+        uses: actions/download-artifact@v4
+        with:
+          pattern: wheel-*
+          merge-multiple: false
+          path: staged-wheels
+
+      - name: Validate all wheels, hash artifacts, and unpack Linux .so files
+        id: verify_wheels
+        env:
+          PKG_VERSION: ${{ needs.prepare.outputs.pkg_version }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/python_release.py verify-wheels \
+            --package eth-xmss-vrf \
+            --artifact-prefix wheel \
+            --pkg-version "$PKG_VERSION" \
+            --stage-root staged-wheels \
+            --unpack-linux-so
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-elf-checkers
+          path: elf-checkers
+
+      - name: Verify the exact unpacked Linux wheel ELFs
+        env:
+          X64_SO: ${{ steps.verify_wheels.outputs.x86_64_so }}
+          ARM_SO: ${{ steps.verify_wheels.outputs.aarch64_so }}
+          ETH_XMSS_VRF_CHECKER_DIR: ${{ github.workspace }}/elf-checkers
+        run: |
+          set -euo pipefail
+          chmod +x elf-checkers/check-linked-elf-*
+          bash formal/scripts/check-linked-artifacts.sh x86_64 "$X64_SO"
+          bash formal/scripts/check-linked-artifacts.sh aarch64 "$ARM_SO"

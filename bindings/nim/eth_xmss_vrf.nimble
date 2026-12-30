@@ -4,7 +4,7 @@ from std/os import quoteShell
 from std/strutils import startsWith
 
 packageName   = "eth_xmss_vrf"
-version       = "0.3.0" # x-release-please-version
+version       = "0.4.1" # x-release-please-version
 author        = "The eth-xmss-vrf contributors"
 description   = "Ethereum post-quantum leanXMSS signatures and leanVRF"
 license       = "MIT or Apache License 2.0"
@@ -19,7 +19,7 @@ taskRequires "test", "unittest2"
 task test, "Run the tests under refc and orc":
   var archive = ""
   for param in commandLineParams:
-    if param.startsWith("-d:ethXmssVrfNative") or param.startsWith("--define:ethXmssVrfNative"):
+    if param.startsWith("-d:ethXmssVrf") or param.startsWith("--define:ethXmssVrf"):
       archive.add " " & quoteShell(param)
   for mm in ["refc", "orc"]:
     exec "nim c -r -d:release --mm:" & mm & archive & " --nimcache:nimcache/" & mm &

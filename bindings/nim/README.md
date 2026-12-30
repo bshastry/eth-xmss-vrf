@@ -1,8 +1,12 @@
 # Nim bindings (`eth_xmss_vrf`)
 
 Nim bindings for Ethereum post-quantum leanXMSS signatures and leanVRF. On Linux (`x86_64` /
-`amd64` and `aarch64` / `arm64`), both leanXMSS and leanVRF verification run the formally verified
-`xmss_verify` and `vrf_verify` assembly.
+`amd64` and `aarch64` / `arm64`), `xmssVerify` and `vrfVerify` link prebuilt static archives
+(`libeth_xmss_vrf_native.a`) containing the Lean 4–verified `xmss_verify` and `vrf_verify` assembly
+([formal verification scope](https://github.com/ethereum/eth-xmss-vrf/blob/master/formal/README.md));
+final consumer binaries are linked downstream by your Nim/C toolchain. Key generation,
+signing/proving, cache reconstruction, and non-Linux verifiers are implemented in Rust and covered
+by unit, KAT, and differential tests rather than Lean 4 proofs.
 
 ## Installation
 
@@ -11,7 +15,7 @@ your `.nimble` file:
 
 <!-- x-release-please-start-version -->
 ```nim
-requires "https://github.com/ethereum/eth-xmss-vrf?subdir=bindings/nim#nim-v0.3.0"
+requires "https://github.com/ethereum/eth-xmss-vrf?subdir=bindings/nim#nim-v0.4.1"
 ```
 <!-- x-release-please-end -->
 
@@ -19,9 +23,12 @@ Or install directly with Nimble:
 
 <!-- x-release-please-start-version -->
 ```sh
-nimble install "https://github.com/ethereum/eth-xmss-vrf?subdir=bindings/nim#nim-v0.3.0"
+nimble install "https://github.com/ethereum/eth-xmss-vrf?subdir=bindings/nim#nim-v0.4.1"
 ```
 <!-- x-release-please-end -->
+
+(`#nim-v<version>` tags with embedded SHA-256 checksums are published starting with the next
+release; for `v0.4.1` and earlier use `#v0.4.1`.)
 
 On first compile, `eth_xmss_vrf/abi.nim` automatically downloads the matching prebuilt static
 archive (`eth-xmss-vrf-native-<target>.a`) over HTTPS from the release's GitHub Release for Linux
@@ -34,10 +41,18 @@ linker so the formally verified assembly bytes are preserved.
 ### Offline builds and custom native archives
 
 - Pass `-d:ethXmssVrfNativeDir=/path/to/dir` (a directory containing `libeth_xmss_vrf_native.a`)
-  for offline/read-only environments, custom targets, or locally built archives.
+  for offline/read-only environments, custom targets, or locally built archives. Combine with
+  `-d:ethXmssVrfNativeSha256=<64-hex>` to verify the local archive's SHA-256 digest before linking.
 - Pass `-d:ethXmssVrfNativeUrl=https://...` to override the download base URL (non-HTTPS URLs
   require `-d:ethXmssVrfAllowInsecureUrl`), and `-d:ethXmssVrfNativeSha256=<64-hex>` to override
   the expected archive SHA-256 digest.
+
+## Stateful XMSS signing
+
+> **Warning:** **leanXMSS is stateful and this library does not persist used leaf indices.**
+> Callers must durably and atomically reserve each `leafIndex` before calling `sign` (including
+> across crashes, restarts, backups, and concurrent signer instances). Signing two different
+> messages with the same `(seed, leafIndex)` breaks security.
 
 ## Example
 

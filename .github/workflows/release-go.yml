@@ -7,6 +7,18 @@ on:
         description: Git tag to package and publish to the Go module proxy
         required: true
         type: string
+      dry_run:
+        description: Build and test without publishing, attaching, or deploying
+        default: true
+        type: boolean
+      shared_checkers:
+        description: Use the linked-ELF checkers already built by the caller
+        default: false
+        type: boolean
+      shared_native:
+        description: Use the native static archives already built by the caller
+        default: false
+        type: boolean
   workflow_dispatch:
     inputs:
       ref:
@@ -24,110 +36,18 @@ permissions:
   contents: read
 
 jobs:
-  native:
-    uses: ./.github/workflows/build-native-static.yml
+  build:
+    uses: ./.github/workflows/release-go-build.yml
     with:
       ref: ${{ inputs.ref || github.ref }}
-      artifact_prefix: go-native
-
-  module:
-    name: Assemble Go module proxy files
-    needs: native
-    runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.assemble.outputs.version }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref || github.ref }}
-
-      - uses: actions/download-artifact@v4
-        with:
-          path: native
-          pattern: go-native-*
-          merge-multiple: true
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: bindings/go/go.mod
-          cache: false
-
-      - name: Assemble module proxy files
-        id: assemble
-        env:
-          TARGET_TAG: ${{ inputs.ref || github.ref_name }}
-          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
-        run: |
-          set -euo pipefail
-          version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)
-          test -n "$version"
-          if [ "$DRY_RUN" != "true" ] && [ "$TARGET_TAG" != "v${version}" ]; then
-            echo "ERROR: release tag '$TARGET_TAG' does not match Cargo.toml version 'v${version}'" >&2
-            exit 1
-          fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          sh bindings/go/scripts/assemble-module.sh "$version" native go-module
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: go-module
-          path: go-module/proxy
-          if-no-files-found: error
-          retention-days: 1
-
-  smoke-test:
-    name: Smoke-test Go consumer (${{ matrix.runner }})
-    needs: module
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
-    runs-on: ${{ matrix.runner }}
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref || github.ref }}
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: go-module
-          path: go-module
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: bindings/go/go.mod
-          cache: false
-
-      - name: Remove preinstalled Rust toolchain so consumer proves zero Rust dependency
-        run: |
-          rm -rf "$HOME/.cargo" "$HOME/.rustup"
-          if [ "$RUNNER_OS" = macOS ]; then
-            brew uninstall --ignore-dependencies --force rustup rust 2>/dev/null || true
-          fi
-          for tool in cargo rustc rustup; do
-            while path=$(command -v "$tool" 2>/dev/null); do
-              if [ -w "$path" ]; then
-                echo "removing $path"
-                rm -f "$path"
-              else
-                echo "ERROR: cannot remove non-writable $path" >&2
-                exit 1
-              fi
-            done
-          done
-
-      - name: Run Go consumer smoke test
-        env:
-          VERSION: ${{ needs.module.outputs.version }}
-        run: sh bindings/go/scripts/consumer-smoke.sh go-module "$VERSION"
+      dry_run: ${{ inputs.dry_run }}
+      shared_checkers: ${{ inputs.shared_checkers }}
+      shared_native: ${{ inputs.shared_native }}
 
   attach:
     name: Attach Go module proxy files to GitHub Release
-    needs: [module, smoke-test]
-    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+    needs: build
+    if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -137,18 +57,70 @@ jobs:
           name: go-module
           path: go-module
 
-      - name: Upload proxy files to GitHub Release
+      - name: Upload proxy files to GitHub Release (enforcing version immutability)
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.ref || github.ref_name }}
-          VERSION: v${{ needs.module.outputs.version }}
+          VERSION: v${{ needs.build.outputs.version }}
           MODULE: ethereum.github.io/eth-xmss-vrf/go
         run: |
           set -euo pipefail
+          TAG=${TAG#refs/tags/}
           for ext in info mod zip; do
             cp "go-module/${MODULE}/@v/${VERSION}.${ext}" "go-module-${VERSION}.${ext}"
           done
-          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" "go-module-${VERSION}.info" "go-module-${VERSION}.mod" "go-module-${VERSION}.zip" --clobber
+
+          # Go module versions are immutable once recorded by sum.golang.org. Check both existing
+          # GitHub Release assets and (on the canonical repository) the live GitHub Pages GOPROXY:
+          # fail loudly if any already-published file differs, and skip re-uploading byte-identical
+          # files so re-running the attach job with the same artifact is idempotent without ever
+          # overwriting published artifacts.
+          existing_assets=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          mkdir -p existing-release existing-goproxy
+          to_upload=()
+          for ext in info mod zip; do
+            asset="go-module-${VERSION}.${ext}"
+            new_sha=$(sha256sum "$asset" | awk '{print $1}')
+
+            if [ "$GITHUB_REPOSITORY" = "ethereum/eth-xmss-vrf" ]; then
+              url="https://ethereum.github.io/eth-xmss-vrf/goproxy/${MODULE}/@v/${VERSION}.${ext}"
+              http_code=$(curl -sS --connect-timeout 10 --max-time 30 --retry 3 -o "existing-goproxy/${asset}" -w '%{http_code}' "$url")
+              if [ "$http_code" = "200" ]; then
+                if ! cmp -s "$asset" "existing-goproxy/${asset}"; then
+                  pub_sha=$(sha256sum "existing-goproxy/${asset}" | awk '{print $1}')
+                  echo "ERROR: refusing to replace already-published Go module file ${url}" >&2
+                  echo "  published sha256: ${pub_sha}" >&2
+                  echo "  rebuilt   sha256: ${new_sha}" >&2
+                  echo "Go module versions are immutable on sum.golang.org; cut a new patch version instead." >&2
+                  exit 1
+                fi
+              elif [ "$http_code" != "404" ]; then
+                echo "ERROR: unexpected HTTP ${http_code} checking live GOPROXY immutability at ${url}" >&2
+                exit 1
+              fi
+            fi
+
+            if grep -Fxq "$asset" <<< "$existing_assets"; then
+              gh release download "$TAG" -R "$GITHUB_REPOSITORY" --dir existing-release --pattern "$asset"
+              if ! cmp -s "$asset" "existing-release/${asset}"; then
+                rel_sha=$(sha256sum "existing-release/${asset}" | awk '{print $1}')
+                echo "ERROR: refusing to overwrite existing GitHub Release asset ${asset} on ${TAG}" >&2
+                echo "  existing sha256: ${rel_sha}" >&2
+                echo "  rebuilt  sha256: ${new_sha}" >&2
+                echo "Go module versions are immutable on sum.golang.org; cut a new patch version instead." >&2
+                exit 1
+              fi
+              echo "verified identical existing release asset: ${asset} (${new_sha})"
+            else
+              to_upload+=("$asset")
+            fi
+          done
+
+          if [ "${#to_upload[@]}" -eq 0 ]; then
+            echo "All Go module proxy files for ${VERSION} already exist with identical digests; skipping upload."
+          else
+            gh release upload "$TAG" -R "$GITHUB_REPOSITORY" "${to_upload[@]}"
+          fi
 
   deploy-pages:
     name: Deploy Go module proxy to GitHub Pages
@@ -157,6 +129,7 @@ jobs:
     # after both release-go and release-java finish so we don't upload two github-pages artifacts.
     if: ${{ github.event_name == 'workflow_dispatch' && !inputs.dry_run }}
     permissions:
+      actions: read
       contents: read
       pages: write
       id-token: write

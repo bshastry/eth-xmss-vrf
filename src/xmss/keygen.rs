@@ -11,16 +11,16 @@ use core::ops::RangeInclusive;
 
 use zeroize::Zeroizing;
 
-use super::primitives::{
-    ADRS_KEYS, ADRS_SURROGATE, ADRS_WOTS_PRF, adrs, chain_adrs, node_adrs, truncate, wots_pk_adrs,
-};
+use super::fused::{wots_leaves_fused, xmss_merkle_nodes};
+use super::primitives::{ADRS_KEYS, ADRS_SURROGATE, ADRS_WOTS_PRF, adrs};
 use super::verify::PublicKey;
 use super::{
-    Adrs, CHAIN_LEN, Digest, LOG_LIFETIME, LeafIndex, N, PREFIX_LEN, PUBLIC_PARAM_LEN,
-    PublicParam, SEED_LEN, SEED_TAG, Seed, V,
+    Adrs, Digest, LOG_LIFETIME, LeafIndex, N, PUBLIC_PARAM_LEN, PublicParam, SEED_TAG, Seed, V,
 };
-use crate::keccak::{OUT_LEN, hash_many, shake256, shake256_many, wipe};
-use crate::keygen::run_parallel_chunks;
+use crate::keccak::{shake256, wipe};
+#[cfg(feature = "gpu")]
+use crate::keygen::{BatchProgress, verify_gpu_nodes};
+use crate::keygen::par_fill_vec;
 use crate::{Error, KeygenOptions};
 
 /// A stateful leanXMSS secret key holding the seed, `SK.prf`, public key, and cached upper tree
@@ -51,6 +51,23 @@ impl core::fmt::Debug for SecretKey {
 }
 
 impl SecretKey {
+    fn from_tree(
+        key_seed: &Seed,
+        public_param: PublicParam,
+        sk_prf: Zeroizing<SkPrf>,
+        tree: Tree,
+    ) -> Self {
+        Self {
+            key_seed: *key_seed,
+            sk_prf: *sk_prf,
+            public_key: PublicKey {
+                public_param,
+                merkle_root: tree.root(),
+            },
+            tree,
+        }
+    }
+
     pub(super) fn from_cache(
         key_seed: &Seed,
         log_lifetime: u32,
@@ -62,15 +79,7 @@ impl SecretKey {
             return None;
         }
         let tree = Tree::load(&public_param, key_seed, log_lifetime, cached)?;
-        Some(Self {
-            key_seed: *key_seed,
-            sk_prf: *sk_prf,
-            public_key: PublicKey {
-                public_param,
-                merkle_root: tree.root(),
-            },
-            tree,
-        })
+        Some(Self::from_tree(key_seed, public_param, sk_prf, tree))
     }
 
     /// Derives a key over leaf indices `0..2^log_lifetime` (`log_lifetime <= 32`) deterministically
@@ -105,7 +114,7 @@ impl SecretKey {
     /// # Errors
     ///
     /// Fails with [`Error::InvalidLogLifetime`] when `log_lifetime > 32`, or [`Error::Cancelled`]
-    /// if cancelled via [`KeygenOptions::with_cancel`].
+    /// if cancelled via [`KeygenOptions::with_cancel`] or [`KeygenOptions::with_cancel_check`].
     pub fn from_seed_with_options(
         seed: &Seed,
         log_lifetime: u32,
@@ -114,20 +123,9 @@ impl SecretKey {
         let Some(leaves) = leaf_range(log_lifetime) else {
             return Err(Error::InvalidLogLifetime { log_lifetime });
         };
-        if options.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
         let (public_param, sk_prf) = key_values(seed, &leaves);
         let tree = Tree::build(&public_param, seed, log_lifetime, options)?;
-        Ok(Self {
-            key_seed: *seed,
-            sk_prf: *sk_prf,
-            public_key: PublicKey {
-                public_param,
-                merkle_root: tree.root(),
-            },
-            tree,
-        })
+        Ok(Self::from_tree(seed, public_param, sk_prf, tree))
     }
 
     /// Derives a key over leaf indices `0..2^log_lifetime` (`log_lifetime <= 32`) using the GPU for
@@ -146,24 +144,43 @@ impl SecretKey {
     /// execution fails.
     #[cfg(feature = "gpu")]
     pub fn from_seed_gpu(
-        gpu: &super::gpu::GpuKeygen,
+        gpu: &crate::GpuKeygen,
         seed: &Seed,
         log_lifetime: u32,
+    ) -> Result<Self, Error> {
+        Self::from_seed_gpu_with_options(gpu, seed, log_lifetime, KeygenOptions::new())
+    }
+
+    /// Derives a key over leaf indices `0..2^log_lifetime` (`log_lifetime <= 32`) on the GPU using
+    /// custom [`KeygenOptions`] (cooperative cancellation and/or calling-thread progress callback
+    /// checked between GPU batches; `with_threads` applies only if `log_lifetime < 10` falls back
+    /// to CPU).
+    ///
+    /// Pass `32` ([`LOG_LIFETIME`]) for the full `2^32`-leaf tree; smaller values build a pruned
+    /// key with a distinct public key. Never reuse one seed with two different values of
+    /// `log_lifetime`.
+    ///
+    /// The caller retains ownership of `seed` and is responsible for zeroizing it when no longer
+    /// needed.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`Error::InvalidLogLifetime`] when `log_lifetime > 32`, [`Error::Cancelled`] if
+    /// cancelled via [`KeygenOptions::with_cancel`] or [`KeygenOptions::with_cancel_check`], or
+    /// [`Error::Gpu`] if GPU execution fails.
+    #[cfg(feature = "gpu")]
+    pub fn from_seed_gpu_with_options(
+        gpu: &crate::GpuKeygen,
+        seed: &Seed,
+        log_lifetime: u32,
+        options: KeygenOptions<'_>,
     ) -> Result<Self, Error> {
         let Some(leaves) = leaf_range(log_lifetime) else {
             return Err(Error::InvalidLogLifetime { log_lifetime });
         };
         let (public_param, sk_prf) = key_values(seed, &leaves);
-        let tree = Tree::build_gpu(gpu, &public_param, seed, log_lifetime)?;
-        Ok(Self {
-            key_seed: *seed,
-            sk_prf: *sk_prf,
-            public_key: PublicKey {
-                public_param,
-                merkle_root: tree.root(),
-            },
-            tree,
-        })
+        let tree = Tree::build_gpu(gpu, &public_param, seed, log_lifetime, options)?;
+        Ok(Self::from_tree(seed, public_param, sk_prf, tree))
     }
 
     /// Encodes the key as its 32-byte secret seed.
@@ -252,37 +269,37 @@ impl Tree {
         log_lifetime: u32,
         options: KeygenOptions<'_>,
     ) -> Result<Self, Error> {
-        let count = cached_nodes(log_lifetime);
-        let (threads, cancel, mut reporter) = options.into_parts(count as u64);
-        let mut cached = vec![[0u8; N]; count];
-        run_parallel_chunks(
-            &mut cached,
-            1,
-            threads,
-            cancel.as_ref(),
-            &mut reporter,
-            |chunk_idx, dst| {
-                let j = chunk_idx as u32;
-                dst[0] = subtree(pp, seed, log_lifetime, j << CACHED_LEVEL)[CACHED_LEVEL][0];
-            },
-        )?;
+        let (cached, mut progress) =
+            par_fill_vec(cached_nodes(log_lifetime), 1, [0u8; N], options, |chunk_idx, dst| {
+                dst[0] = cached_subtree_root(pp, seed, log_lifetime, (chunk_idx as u32) << CACHED_LEVEL);
+            })?;
+        progress.check_cancelled()?;
         let tree = Self::from_cached_level(pp, seed, log_lifetime, cached);
-        reporter.finish_and_check(cancel.as_ref())?;
+        progress.finish()?;
         Ok(tree)
     }
 
     #[cfg(feature = "gpu")]
     fn build_gpu(
-        gpu: &super::gpu::GpuKeygen,
+        gpu: &crate::GpuKeygen,
         pp: &PublicParam,
         seed: &Seed,
         log_lifetime: u32,
+        options: KeygenOptions<'_>,
     ) -> Result<Self, crate::Error> {
         if (log_lifetime as usize) < CACHED_LEVEL {
-            return Self::build(pp, seed, log_lifetime, KeygenOptions::new());
+            return Self::build(pp, seed, log_lifetime, options);
         }
-        let cached = gpu.compute_cached_level(pp, seed, cached_nodes(log_lifetime))?;
-        Ok(Self::from_cached_level(pp, seed, log_lifetime, cached))
+        let count = cached_nodes(log_lifetime);
+        let mut progress = BatchProgress::new(count as u64, options)?;
+        let cached = gpu.compute_xmss_cached_level(pp, seed, count, &mut progress)?;
+        verify_gpu_nodes("leanXMSS", &cached, &mut progress, |idx| {
+            subtree(pp, seed, log_lifetime, (idx as u32) << CACHED_LEVEL)[CACHED_LEVEL][0]
+        })?;
+        progress.check_cancelled()?;
+        let tree = Self::from_cached_level(pp, seed, log_lifetime, cached);
+        progress.into_final().finish()?;
+        Ok(tree)
     }
 
     fn from_cached_level(
@@ -346,6 +363,37 @@ pub(super) fn subtree(
     build_levels(pp, seed, first, 0, CACHED_LEVEL, base)
 }
 
+/// Computes the level-`CACHED_LEVEL` root for the subtree starting at `first` without retaining
+/// intermediate levels for full subtrees (`log_lifetime >= CACHED_LEVEL`).
+pub(crate) fn cached_subtree_root(
+    pp: &PublicParam,
+    seed: &Seed,
+    log_lifetime: u32,
+    first: LeafIndex,
+) -> Digest {
+    if (log_lifetime as usize) < CACHED_LEVEL {
+        return subtree(pp, seed, log_lifetime, first)[CACHED_LEVEL][0];
+    }
+    let leaf_count = 1usize << CACHED_LEVEL;
+    let mut nodes = vec![[0u8; N]; leaf_count];
+    wots_leaves_fused(pp, seed, first, &mut nodes);
+    let mut parents = vec![[0u8; N]; leaf_count / 2];
+    let mut count = leaf_count;
+    for level in 1..=CACHED_LEVEL {
+        let parent_count = count / 2;
+        xmss_merkle_nodes(
+            pp,
+            level as u32,
+            first >> level,
+            &nodes[..count],
+            &mut parents[..parent_count],
+        );
+        core::mem::swap(&mut nodes, &mut parents);
+        count = parent_count;
+    }
+    nodes[0]
+}
+
 /// Builds tree levels `from..=to` upward from `base` (nodes at `from`, starting at `first`).
 fn build_levels(
     pp: &PublicParam,
@@ -360,12 +408,22 @@ fn build_levels(
         let below = levels.last().unwrap();
         let first_below = first >> (level - 1 - from);
         let first_here = first >> (level - from);
-        let parent_count = below.len().div_ceil(2) as u32;
-        let child = |c| node_or_surrogate(pp, seed, below, first_below, level - 1, c);
-
-        let inputs = (first_here..first_here + parent_count)
-            .map(|j| (node_adrs(level, j), [child(2 * j), child(2 * j + 1)]));
-        levels.push(th_many(pp, inputs));
+        let parent_count = below.len().div_ceil(2);
+        let mut parents = vec![[0u8; N]; parent_count];
+        if first_below & 1 == 0 && below.len() == parent_count * 2 {
+            // Complete level: children are already contiguous in `below`, avoiding an extra copy
+            // (80 MiB at b=32).
+            xmss_merkle_nodes(pp, level as u32, first_here, below, &mut parents);
+        } else {
+            let mut pair = [[0u8; N]; 2];
+            for (i, dst) in parents.iter_mut().enumerate() {
+                let j = first_here + i as u32;
+                pair[0] = node_or_surrogate(pp, seed, below, first_below, level - 1, 2 * j);
+                pair[1] = node_or_surrogate(pp, seed, below, first_below, level - 1, 2 * j + 1);
+                xmss_merkle_nodes(pp, level as u32, j, &pair, core::slice::from_mut(dst));
+            }
+        }
+        levels.push(parents);
     }
     levels
 }
@@ -394,49 +452,17 @@ fn surrogate(pp: &PublicParam, seed: &Seed, level: usize, j: u32) -> Digest {
 // Batched WOTS+C leaf generation
 // ---------------------------------------------------------------------------
 
-/// Computes `n` consecutive WOTS Merkle leaves starting at `first`, batching secret derivation,
-/// chain steps, and public key compression across all `n` leaves.
+/// Computes `n` consecutive WOTS Merkle leaves starting at `first`, fusing secret derivation,
+/// chain steps, and public key compression in L1 cache.
 fn wots_public_leaves(
     pp: &PublicParam,
     seed: &Seed,
     first: LeafIndex,
     n: usize,
 ) -> Vec<Digest> {
-    let mut values = wots_secrets_many(pp, seed, first, n);
-    for step in 0..CHAIN_LEN - 1 {
-        let inputs = values.iter().enumerate().map(|(idx, &val)| {
-            let leaf = first + (idx / V) as u32;
-            let chain_idx = idx % V;
-            (chain_adrs(leaf, chain_idx, step), [val])
-        });
-        values = Zeroizing::new(th_many(pp, inputs));
-    }
-
-    let pk_inputs = values
-        .as_chunks::<V>()
-        .0
-        .iter()
-        .enumerate()
-        .map(|(k, &ends)| (wots_pk_adrs(first + k as u32), ends));
-    th_many(pp, pk_inputs)
-}
-
-fn wots_secrets_many(
-    pp: &PublicParam,
-    seed: &Seed,
-    first: LeafIndex,
-    n: usize,
-) -> Zeroizing<Vec<Digest>> {
-    const INPUT_LEN: usize = PREFIX_LEN + SEED_LEN;
-    let mut inputs = Zeroizing::new(Vec::with_capacity(n * INPUT_LEN));
-    for k in 0..n as u32 {
-        inputs.extend_from_slice(pp);
-        inputs.extend_from_slice(&adrs(ADRS_WOTS_PRF, first + k, 0, 0));
-        inputs.extend_from_slice(seed);
-    }
-    let mut out = Zeroizing::new(vec![[0u8; N]; n * V]);
-    shake256_many(&inputs, INPUT_LEN, out.as_flattened_mut(), V * N);
-    out
+    let mut leaves = vec![[0u8; N]; n];
+    wots_leaves_fused(pp, seed, first, &mut leaves);
+    leaves
 }
 
 /// Derives the `v` WOTS chain secrets for leaf `e` directly into `out` (caller wipes `out`).
@@ -474,28 +500,10 @@ fn secrets(pp: &PublicParam, seed: &Seed, a: &Adrs, out: &mut [Digest]) {
     shake256(&[pp, a, seed], out.as_flattened_mut());
 }
 
-/// Batched `th_digests` over many equal-sized inputs (`K` digests each), wiping all intermediate
-/// input/output buffers before returning.
-fn th_many<const K: usize>(
-    pp: &PublicParam,
-    inputs: impl ExactSizeIterator<Item = (Adrs, [Digest; K])>,
-) -> Vec<Digest> {
-    let input_len = PREFIX_LEN + K * N;
-    let mut data = Zeroizing::new(Vec::with_capacity(inputs.len() * input_len));
-    for (a, values) in inputs {
-        data.extend_from_slice(pp);
-        data.extend_from_slice(&a);
-        data.extend_from_slice(values.as_flattened());
-    }
-    let count = data.len() / input_len;
-    let mut wide = Zeroizing::new(vec![[0u8; OUT_LEN]; count]);
-    hash_many(&data, input_len, wide.as_flattened_mut());
-    wide.iter().map(|&digest| truncate(digest)).collect()
-}
-
 #[cfg(test)]
 mod tests {
-    use super::super::primitives::{ADRS_CHAIN, chain, node, th_digests, wots_pk};
+    use super::super::primitives::{chain, node, wots_pk};
+    use super::super::{CHAIN_LEN, MESSAGE_LEN, SEED_LEN};
     use super::*;
 
     fn one_key_leaf(pp: &PublicParam, seed: &Seed, e: LeafIndex) -> Digest {
@@ -514,18 +522,6 @@ mod tests {
             let child = |c| by_the_rule(pp, seed, b, level - 1, c);
             node(pp, level, j, &[child(2 * j), child(2 * j + 1)])
         }
-    }
-
-    #[test]
-    fn th_many_is_th() {
-        let pp = [3; PUBLIC_PARAM_LEN];
-        let inputs = (0..70u8).map(|i| (adrs(ADRS_CHAIN, i.into(), 0, 0), [[i; N], [!i; N]]));
-        let digests = th_many(&pp, inputs.clone());
-        assert_eq!(
-            digests,
-            Vec::from_iter(inputs.map(|(a, values)| th_digests(&pp, &a, &values)))
-        );
-        assert_eq!(digests.capacity(), digests.len());
     }
 
     #[test]
@@ -561,5 +557,52 @@ mod tests {
             key_values(&seed, &(0..=LeafIndex::MAX)).0,
         ];
         assert!(params[0] != params[1] && params[0] != params[2] && params[1] != params[2]);
+    }
+
+    #[test]
+    fn cancel_before_upper_tree_folding_aborts_xmss_keygen() {
+        let seed = [8; SEED_LEN];
+        let mut checks = 0usize;
+        let mut saw_final = false;
+        let opts = KeygenOptions::new()
+            .with_threads(core::num::NonZeroUsize::new(1).unwrap())
+            .with_cancel_check(|| {
+                checks += 1;
+                // Call 1 is preflight; call 2 is the pre-folding check after the single chunk.
+                checks >= 2
+            })
+            .with_progress(|done, total| {
+                if done == total {
+                    saw_final = true;
+                }
+            });
+        let err = SecretKey::from_seed_with_options(&seed, 4, opts).unwrap_err();
+        assert_eq!(err, Error::Cancelled);
+        assert_eq!(checks, 2);
+        assert!(!saw_final);
+    }
+
+    #[test]
+    fn xmss_keygen_succeeds_on_constrained_stack() {
+        let seed = [0x66; SEED_LEN];
+        let msg = [0x33u8; MESSAGE_LEN];
+
+        let (pk, sig) = std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let sk = SecretKey::from_seed_with_options(
+                    &seed,
+                    10,
+                    KeygenOptions::new().with_threads(core::num::NonZeroUsize::new(1).unwrap()),
+                )
+                .unwrap();
+                let pk = sk.public_key();
+                let sig = sk.sign(&msg, 777).unwrap();
+                (pk, sig)
+            })
+            .expect("spawn constrained-stack thread")
+            .join()
+            .expect("xmss keygen on 128 KiB stack");
+        pk.verify(&msg, &sig).unwrap();
     }
 }

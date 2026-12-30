@@ -1,9 +1,11 @@
 #!/bin/sh
-# Embed per-target SHA-256 digests from a SHA256SUMS manifest into bindings/nim/eth_xmss_vrf/abi.nim.
+# Embed per-target SHA-256 digests from an eth-xmss-vrf-native-SHA256SUMS manifest into
+# bindings/nim/eth_xmss_vrf/abi.nim.
 set -eu
+export LC_ALL=C
 
 if [ "$#" -ne 2 ]; then
-    echo "usage: $0 SHA256SUMS ABI_NIM_PATH" >&2
+    echo "usage: $0 SHA256SUMS_FILE ABI_NIM_PATH" >&2
     exit 64
 fi
 
@@ -20,15 +22,15 @@ if [ ! -f "$abi_file" ]; then
 fi
 
 tmp="${abi_file}.pin.$$"
-trap 'rm -f "$tmp"' EXIT
+trap 'rm -f "$tmp" "${tmp}.next"' EXIT
 cp "$abi_file" "$tmp"
 
 for target in x86_64-linux-gnu aarch64-linux-gnu universal-macos x86_64-windows-gnu; do
     filename="eth-xmss-vrf-native-$target.a"
-    digest=$(awk -v f="$filename" '$2 == f {print tolower($1)}' "$sums_file")
+    digest=$(awk -v f="$filename" 'NF == 2 && $2 == f {print tolower($1)}' "$sums_file")
     count=$(printf '%s\n' "$digest" | awk 'NF {c++} END {print c+0}')
     if [ "$count" -ne 1 ]; then
-        echo "ERROR: expected exactly 1 SHA256SUMS entry for $filename, got $count" >&2
+        echo "ERROR: expected exactly 1 checksum entry for $filename, got $count" >&2
         exit 1
     fi
     case "$digest" in
@@ -50,7 +52,9 @@ for target in x86_64-linux-gnu aarch64-linux-gnu universal-macos x86_64-windows-
 
     awk -v m="$marker" -v d="$digest" '
         index($0, m) > 0 {
-            sub(/"[0-9a-fA-F]*"/, "\"" d "\"")
+            if (sub(/"[0-9a-fA-F]*"/, "\"" d "\"") != 1) {
+                exit 2
+            }
             replaced++
         }
         { print }

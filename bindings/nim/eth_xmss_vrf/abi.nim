@@ -7,31 +7,15 @@
 ## `-d:ethXmssVrfNativeSha256=<64-hex>`) before caching and on every subsequent build before
 ## linking. Pass `-d:ethXmssVrfNativeUrl=URL` to override the download base URL (HTTPS required
 ## unless `-d:ethXmssVrfAllowInsecureUrl` is also set), or `-d:ethXmssVrfNativeDir=DIR` to link a
-## local `libeth_xmss_vrf_native.a` directly (offline builds / custom targets).
+## local `libeth_xmss_vrf_native.a` directly (offline builds / custom targets; optionally combined
+## with `-d:ethXmssVrfNativeSha256=<64-hex>` to verify the local archive before linking).
 
 {.push raises: [], gcsafe.}
 
 from std/os import parentDir, `/`, fileExists
-from std/strutils import startsWith, strip, toLowerAscii
-when hostOS == "windows":
-  from std/os import quoteShellWindows
-  from std/strutils import replace
-  func quoteHostShell(s: string): string {.compileTime.} = quoteShellWindows(s)
-  func quotePs(s: string): string {.compileTime.} = "'" & s.replace("'", "''") & "'"
-else:
-  from std/os import quoteShellPosix
-  func quoteHostShell(s: string): string {.compileTime.} = quoteShellPosix(s)
-
-func isSha256Hex(s: string): bool {.compileTime, used.} =
-  if s.len != 64:
-    return false
-  for c in s:
-    if c notin {'0'..'9', 'a'..'f'}:
-      return false
-  true
 
 const
-  ethXmssVrfVersion = "0.3.0" # x-release-please-version
+  ethXmssVrfVersion = "0.4.1" # x-release-please-version
   ethXmssVrfNativeDir {.strdefine.} = ""
   ethXmssVrfNativeUrl {.strdefine, used.} =
     "https://github.com/ethereum/eth-xmss-vrf/releases/download/v" & ethXmssVrfVersion
@@ -40,7 +24,32 @@ const
   packageDir = currentSourcePath().parentDir().parentDir()
   exvHeader = packageDir / "include" / "eth_xmss_vrf_native.h"
 
-  bundledTarget =
+when hostOS == "windows":
+  from std/os import quoteShellWindows
+  func quoteHostShell(s: string): string {.compileTime.} = quoteShellWindows(s)
+  when ethXmssVrfNativeDir.len == 0 or ethXmssVrfNativeSha256.len > 0:
+    from std/strutils import replace
+    func quotePs(s: string): string {.compileTime.} = "'" & s.replace("'", "''") & "'"
+else:
+  from std/os import quoteShellPosix
+  func quoteHostShell(s: string): string {.compileTime.} = quoteShellPosix(s)
+
+when ethXmssVrfNativeDir.len == 0 or ethXmssVrfNativeSha256.len > 0:
+  from std/strutils import strip, toLowerAscii
+
+  func isSha256Hex(s: string): bool {.compileTime.} =
+    if s.len != 64:
+      return false
+    for c in s:
+      if c notin {'0'..'9', 'a'..'f'}:
+        return false
+    true
+
+when ethXmssVrfNativeDir.len == 0:
+  from std/strutils import startsWith
+
+const
+  bundledTarget {.used.} =
     when defined(linux) and not defined(musl) and not defined(android) and defined(amd64):
       "x86_64-linux-gnu"
     elif defined(linux) and not defined(musl) and not defined(android) and defined(arm64):
@@ -71,6 +80,35 @@ when ethXmssVrfNativeDir.len > 0:
   const nativeArchive = ethXmssVrfNativeDir / "libeth_xmss_vrf_native.a"
   when not fileExists(nativeArchive):
     {.error: "missing native archive: " & nativeArchive & " (pass -d:ethXmssVrfNativeDir=DIR)".}
+  when ethXmssVrfNativeSha256.len > 0:
+    const expectedSha256 = ethXmssVrfNativeSha256.strip().toLowerAscii()
+    when not isSha256Hex(expectedSha256):
+      {.error: "invalid -d:ethXmssVrfNativeSha256 value (expected 64 lowercase/uppercase hex characters)".}
+    const
+      verifyLocal =
+        when hostOS == "windows":
+          "powershell.exe -NoProfile -NonInteractive -Command " & quoteShellWindows(
+            "$ErrorActionPreference='Stop'; " &
+            "$dst=" & quotePs(nativeArchive) & "; " &
+            "$expected=" & quotePs(expectedSha256) & "; " &
+            "$actual=(Get-FileHash -Algorithm SHA256 -LiteralPath $dst).Hash.ToLowerInvariant(); " &
+            "if ($actual -ne $expected) { " &
+              "throw ('SHA-256 mismatch for ' + $dst + ': expected ' + $expected + ', got ' + $actual) " &
+            "}"
+          )
+        else:
+          "sh -c 'dst=$1; expected=$2; " &
+            "if command -v sha256sum >/dev/null 2>&1; then actual=$(sha256sum < \"$dst\" | awk \"{print \\$1}\"); " &
+            "elif command -v shasum >/dev/null 2>&1; then actual=$(shasum -a 256 < \"$dst\" | awk \"{print \\$1}\"); " &
+            "elif command -v openssl >/dev/null 2>&1; then actual=$(openssl dgst -sha256 -r < \"$dst\" | awk \"{print \\$1}\"); " &
+            "else echo \"missing sha256sum, shasum, and openssl\" >&2; exit 1; fi; " &
+            "actual=$(printf \"%s\" \"$actual\" | LC_ALL=C tr \"A-F\" \"a-f\"); " &
+            "if [ \"$actual\" != \"$expected\" ]; then " &
+              "echo \"SHA-256 mismatch for $dst: expected $expected, got $actual\" >&2; exit 1; " &
+            "fi' sh " & quoteShellPosix(nativeArchive) & " " & quoteShellPosix(expectedSha256)
+      verifiedLocal = gorgeEx(verifyLocal)
+    when verifiedLocal.exitCode != 0:
+      {.error: "eth_xmss_vrf failed to verify " & nativeArchive & ": " & verifiedLocal.output.}
 else:
   when bundledTarget.len == 0:
     {.error: "eth_xmss_vrf has no prebuilt native archive for this target; pass -d:ethXmssVrfNativeDir=DIR".}
@@ -106,38 +144,38 @@ else:
               "throw ('SHA-256 mismatch for ' + $p + ': expected ' + $expected + ', got ' + $actual) " &
             "} " &
           "}; " &
-          "if (Test-Path -LiteralPath $dst) { Verify-File $dst; exit 0 }; " &
+          "if (Test-Path -LiteralPath $dst -PathType Leaf) { Verify-File $dst; exit 0 }; " &
           "$tmp=$dst + '.part.' + [IO.Path]::GetRandomFileName(); " &
           "try { " &
-            "& curl.exe -fsSL --retry 3 " & protoFlag & "--create-dirs -o $tmp $url; " &
-            "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; " &
+            "& curl.exe -fsSL --retry 3 " & protoFlag & "--create-dirs -o $tmp -- $url; " &
+            "if ($LASTEXITCODE -ne 0) { throw ('curl.exe exited with code ' + $LASTEXITCODE) }; " &
             "Verify-File $tmp; " &
-            "Move-Item -Force $tmp $dst; " &
+            "Move-Item -Force -LiteralPath $tmp -Destination $dst; " &
             "Verify-File $dst " &
           "} catch { " &
-            "Remove-Item -Force -ErrorAction SilentlyContinue $tmp; " &
-            "if (Test-Path -LiteralPath $dst) { Verify-File $dst; exit 0 }; " &
+            "Remove-Item -Force -ErrorAction SilentlyContinue -LiteralPath $tmp; " &
+            "if (Test-Path -LiteralPath $dst -PathType Leaf) { Verify-File $dst; exit 0 }; " &
             "throw " &
           "}"
         )
       else:
         "sh -c 'dst=$1; url=$2; expected=$3; " &
           "hash_file() { " &
-            "if command -v sha256sum >/dev/null 2>&1; then sha256sum \"$1\" | awk \"{print \\$1}\"; " &
-            "elif command -v shasum >/dev/null 2>&1; then shasum -a 256 \"$1\" | awk \"{print \\$1}\"; " &
-            "elif command -v openssl >/dev/null 2>&1; then openssl dgst -sha256 -r \"$1\" | awk \"{print \\$1}\"; " &
+            "if command -v sha256sum >/dev/null 2>&1; then sha256sum < \"$1\" | awk \"{print \\$1}\"; " &
+            "elif command -v shasum >/dev/null 2>&1; then shasum -a 256 < \"$1\" | awk \"{print \\$1}\"; " &
+            "elif command -v openssl >/dev/null 2>&1; then openssl dgst -sha256 -r < \"$1\" | awk \"{print \\$1}\"; " &
             "else echo \"missing sha256sum, shasum, and openssl\" >&2; return 1; fi; " &
           "}; " &
           "verify_file() { " &
             "actual=$(hash_file \"$1\") || return 1; " &
-            "actual=$(printf \"%s\" \"$actual\" | tr \"A-F\" \"a-f\"); " &
+            "actual=$(printf \"%s\" \"$actual\" | LC_ALL=C tr \"A-F\" \"a-f\"); " &
             "if [ \"$actual\" != \"$expected\" ]; then " &
               "echo \"SHA-256 mismatch for $1: expected $expected, got $actual\" >&2; return 1; " &
             "fi; " &
           "}; " &
           "if [ -f \"$dst\" ]; then verify_file \"$dst\"; exit $?; fi; " &
           "tmp=\"${dst}.part.$$\"; " &
-          "if curl -fsSL --retry 3 " & protoFlag & "--create-dirs -o \"$tmp\" \"$url\" && verify_file \"$tmp\" && mv -f \"$tmp\" \"$dst\"; then " &
+          "if curl -fsSL --retry 3 " & protoFlag & "--create-dirs -o \"$tmp\" -- \"$url\" && verify_file \"$tmp\" && mv -f \"$tmp\" \"$dst\"; then " &
             "verify_file \"$dst\"; exit $?; " &
           "else " &
             "rm -f \"$tmp\"; [ -f \"$dst\" ] && verify_file \"$dst\"; exit $?; " &
