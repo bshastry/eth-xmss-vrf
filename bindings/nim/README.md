@@ -27,16 +27,18 @@ nimble install "https://github.com/ethereum/eth-xmss-vrf?subdir=bindings/nim#nim
 ```
 <!-- x-release-please-end -->
 
-(`#nim-v<version>` tags with embedded SHA-256 checksums are published starting with the next
-release; for `v0.4.1` and earlier use `#v0.4.1`.)
+(`#nim-v<version>` checksum-pinned tags begin with the next release; `#v0.4.1` uses the legacy
+unverified archive downloader unless you pass `-d:ethXmssVrfNativeDir=DIR` with a locally built
+archive.)
 
 On first compile, `eth_xmss_vrf/abi.nim` automatically downloads the matching prebuilt static
 archive (`eth-xmss-vrf-native-<target>.a`) over HTTPS from the release's GitHub Release for Linux
 (`x86_64-linux-gnu`, `aarch64-linux-gnu`), macOS (`universal-macos`), and Windows MinGW
-(`x86_64-windows-gnu`) — no Rust toolchain is required. Each `nim-v<version>` release tag embeds
-the pinned per-target SHA-256 digests in `abi.nim`, which are verified before caching and on every
-subsequent build before linking. On Linux, `abi.nim` automatically passes `-Wl,--no-relax` to the
-linker so the formally verified assembly bytes are preserved.
+(`x86_64-windows-gnu`) — no Rust toolchain is required. Each checksum-pinned `nim-v<version>` tag
+embeds the per-target SHA-256 digests in `abi.nim`, which are verified before caching (under
+`native/<target>/<sha256>/`) and on every subsequent build before linking. On Linux, `abi.nim`
+automatically passes `-Wl,--no-relax` to the linker so the formally verified assembly bytes are
+preserved.
 
 ### Offline builds and custom native archives
 

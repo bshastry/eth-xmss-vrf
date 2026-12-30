@@ -125,6 +125,30 @@ jobs:
       dry_run: false
     secrets: inherit
 
+  # Push the checksum-pinned nim-vX.Y.Z tag only after publish-release makes the vX.Y.Z
+  # native archives publicly downloadable.
+  publish-nim-tag:
+    needs: [release-please, publish-release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release-please.outputs.tag_name }}
+          fetch-depth: 1
+
+      - name: Publish checksum-pinned nim-v tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release-please.outputs.tag_name }}
+        run: |
+          set -euo pipefail
+          sums="$RUNNER_TEMP/eth-xmss-vrf-native-SHA256SUMS"
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" \
+            -p eth-xmss-vrf-native-SHA256SUMS -O "$sums"
+          sh bindings/nim/scripts/publish-nim-tag.sh "$TAG" "$sums"
+
   # PyPI Trusted Publishing rejects OIDC tokens minted from reusable workflows (`workflow_call`),
   # and releases created with GITHUB_TOKEN do not trigger `on: release` workflows. Dispatching
   # standalone `release-python.yml` via `workflow_dispatch` keeps the OIDC token bound directly to

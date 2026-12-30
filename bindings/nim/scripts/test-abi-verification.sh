@@ -90,10 +90,10 @@ if [ -d "$work/pkg-pinned/native" ] && \
     exit 1
 fi
 
-# Cold download, offline cache hit, and tampered cache rejection (with valid mirror URL).
+# Cold download into content-addressed cache, offline cache hit, and tampered cache rejection.
 nim c -r --warningAsError:UnusedImport --path:"$work/pkg-pinned" --nimcache:"$work/c4" -o:"$work/b4" \
     -d:ethXmssVrfNativeUrl="$mirror_url" -d:ethXmssVrfAllowInsecureUrl "$work/smoke.nim"
-cached="$work/pkg-pinned/native/$target/libeth_xmss_vrf_native.a"
+cached="$work/pkg-pinned/native/$target/$sha/libeth_xmss_vrf_native.a"
 test -f "$cached"
 
 nim c -r --warningAsError:UnusedImport --path:"$work/pkg-pinned" --nimcache:"$work/c5" -o:"$work/b5" \

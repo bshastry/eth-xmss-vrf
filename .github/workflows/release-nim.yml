@@ -49,9 +49,56 @@ jobs:
       shared_native: ${{ inputs.shared_native }}
 
   attach:
-    name: Attach Nim native archives and publish pinned nim-v tag
+    name: Attach Nim native archives and checksums to GitHub Release
     needs: build
     if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: nim-package
+          path: nim-package
+
+      - name: Verify checksums and upload native archives to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RAW_TAG: ${{ inputs.ref || github.ref_name }}
+        run: |
+          set -euo pipefail
+          tag="${RAW_TAG#refs/tags/}"
+          (cd nim-package && sha256sum -c eth-xmss-vrf-native-SHA256SUMS)
+
+          existing=$(gh release view "$tag" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          to_upload=()
+          verify_dir=$(mktemp -d)
+          trap 'rm -rf "$verify_dir"' EXIT
+
+          for file in nim-package/eth-xmss-vrf-native-*.a nim-package/eth-xmss-vrf-native-SHA256SUMS; do
+            name=$(basename -- "$file")
+            if printf '%s\n' "$existing" | grep -Fxq "$name"; then
+              gh release download "$tag" -R "$GITHUB_REPOSITORY" -p "$name" -O "$verify_dir/$name"
+              if ! cmp -s "$file" "$verify_dir/$name"; then
+                echo "ERROR: existing release asset '$name' on '$tag' differs from staged file; refusing to overwrite" >&2
+                exit 1
+              fi
+              echo "verified identical existing release asset: $name"
+            else
+              to_upload+=("$file")
+            fi
+          done
+
+          if [ "${#to_upload[@]}" -gt 0 ]; then
+            gh release upload "$tag" -R "$GITHUB_REPOSITORY" "${to_upload[@]}"
+          fi
+
+  publish-tag:
+    name: Publish checksum-pinned nim-v tag
+    needs: attach
+    # When called from release-please.yml, release-please runs publish-nim-tag after
+    # publish-release so nim-vX.Y.Z is never public while vX.Y.Z is still a draft.
+    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.dry_run }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -64,38 +111,9 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: nim-package
-          path: nim-package
+          path: ${{ runner.temp }}/nim-package
 
-      - name: Upload native archives and push pinned nim-v tag
+      - name: Publish checksum-pinned nim-v tag
         env:
-          GH_TOKEN: ${{ github.token }}
-          RAW_TAG: ${{ inputs.ref || github.ref_name }}
-        run: |
-          set -euo pipefail
-          tag="${RAW_TAG#refs/tags/}"
-          nim_tag="nim-${tag}"
-
-          (cd nim-package && sha256sum -c eth-xmss-vrf-native-SHA256SUMS)
-          if [ -n "$(git ls-remote --tags origin "refs/tags/${nim_tag}")" ]; then
-            echo "ERROR: tag '${nim_tag}' already exists; refusing to overwrite release tag" >&2
-            exit 1
-          fi
-
-          sh bindings/nim/scripts/pin-checksums.sh \
-            nim-package/eth-xmss-vrf-native-SHA256SUMS \
-            bindings/nim/eth_xmss_vrf/abi.nim
-          changed=$(git diff --name-only)
-          if [ "$changed" != "bindings/nim/eth_xmss_vrf/abi.nim" ]; then
-            echo "ERROR: unexpected modified files while pinning checksums: $changed" >&2
-            exit 1
-          fi
-
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -m "chore(nim): pin native archive SHA-256 checksums for ${tag}" -- bindings/nim/eth_xmss_vrf/abi.nim
-          git tag -a "${nim_tag}" -m "Nim bindings for ${tag} with pinned native archive SHA-256 checksums"
-
-          gh release upload "$tag" -R "$GITHUB_REPOSITORY" \
-            nim-package/eth-xmss-vrf-native-*.a \
-            nim-package/eth-xmss-vrf-native-SHA256SUMS
-          git push origin "refs/tags/${nim_tag}"
+          TAG: ${{ inputs.ref || github.ref_name }}
+        run: sh bindings/nim/scripts/publish-nim-tag.sh "$TAG" "$RUNNER_TEMP/nim-package/eth-xmss-vrf-native-SHA256SUMS"

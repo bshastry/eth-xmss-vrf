@@ -1,13 +1,14 @@
 ## Declarations of the internal `exv_*` bridge ABI and the link flags for its static archive.
 ##
-## The archive is `native/<target>/libeth_xmss_vrf_native.a` inside this package. When
-## `-d:ethXmssVrfNativeDir=DIR` is not set, `abi.nim` downloads `eth-xmss-vrf-native-<target>.a`
-## from the release's GitHub Release over HTTPS and verifies its SHA-256 digest against the pinned
-## per-target checksum (embedded on `nim-v<version>` release tags, or overridden via
-## `-d:ethXmssVrfNativeSha256=<64-hex>`) before caching and on every subsequent build before
-## linking. Pass `-d:ethXmssVrfNativeUrl=URL` to override the download base URL (HTTPS required
-## unless `-d:ethXmssVrfAllowInsecureUrl` is also set), or `-d:ethXmssVrfNativeDir=DIR` to link a
-## local `libeth_xmss_vrf_native.a` directly (offline builds / custom targets).
+## The archive is cached at `native/<target>/<sha256>/libeth_xmss_vrf_native.a` inside this package.
+## When `-d:ethXmssVrfNativeDir=DIR` is not set, `abi.nim` downloads
+## `eth-xmss-vrf-native-<target>.a` from the release's GitHub Release over HTTPS and verifies its
+## SHA-256 digest against the pinned per-target checksum (embedded on checksum-pinned
+## `nim-v<version>` tags, or overridden via `-d:ethXmssVrfNativeSha256=<64-hex>`) before caching
+## and on every subsequent build before linking. Pass `-d:ethXmssVrfNativeUrl=URL` to override the
+## download base URL (HTTPS required unless `-d:ethXmssVrfAllowInsecureUrl` is also set), or
+## `-d:ethXmssVrfNativeDir=DIR` to link a local `libeth_xmss_vrf_native.a` directly (offline builds
+## / custom targets).
 
 {.push raises: [], gcsafe.}
 
@@ -45,7 +46,7 @@ const
 
   # Per-target SHA-256 digests of `eth-xmss-vrf-native-<target>.a`.
   # Empty on development refs and `v<version>`; populated automatically on the
-  # `nim-v<version>` release tag by `bindings/nim/scripts/pin-checksums.sh`.
+  # checksum-pinned `nim-v<version>` tag by `bindings/nim/scripts/pin-checksums.sh`.
   bundledSha256 {.used.} =
     when bundledTarget == "x86_64-linux-gnu":
       "" # eth-xmss-vrf-sha256: x86_64-linux-gnu
@@ -66,9 +67,6 @@ when ethXmssVrfNativeDir.len > 0:
     {.error: "missing native archive: " & nativeArchive & " (pass -d:ethXmssVrfNativeDir=DIR)".}
 else:
   from std/strutils import startsWith, strip, toLowerAscii
-  when hostOS == "windows":
-    from std/strutils import replace
-    func quotePs(s: string): string {.compileTime.} = "'" & s.replace("'", "''") & "'"
 
   func isSha256Hex(s: string): bool {.compileTime.} =
     if s.len != 64:
@@ -91,59 +89,30 @@ else:
         " on this ref; depend on #nim-v" & ethXmssVrfVersion &
         ", pass -d:ethXmssVrfNativeSha256=<64-hex>, or pass -d:ethXmssVrfNativeDir=DIR".}
   const
-    nativeArchive = packageDir / "native" / bundledTarget / "libeth_xmss_vrf_native.a"
+    nativeArchive = packageDir / "native" / bundledTarget / expectedSha256 / "libeth_xmss_vrf_native.a"
     baseUrl = ethXmssVrfNativeUrl.strip(leading = false, chars = {'/'})
     nativeUrl = baseUrl & "/eth-xmss-vrf-native-" & bundledTarget & ".a"
   when not nativeUrl.startsWith("https://") and not ethXmssVrfAllowInsecureUrl:
     {.error: "eth_xmss_vrf refuses non-HTTPS archive URL: " & nativeUrl &
       " (pass -d:ethXmssVrfAllowInsecureUrl to override)".}
   const
-    protoFlag = if nativeUrl.startsWith("https://"): "--proto =https " else: ""
+    fetchScript =
+      when hostOS == "windows":
+        packageDir / "eth_xmss_vrf" / "fetch_native.ps1"
+      else:
+        packageDir / "eth_xmss_vrf" / "fetch_native.sh"
     fetchAndVerify =
       when hostOS == "windows":
-        "powershell.exe -NoProfile -NonInteractive -Command " & quoteShellWindows(
-          "$ErrorActionPreference='Stop'; " &
-          "$dst=" & quotePs(nativeArchive) & "; " &
-          "$url=" & quotePs(nativeUrl) & "; " &
-          "$expected=" & quotePs(expectedSha256) & "; " &
-          "function Verify-File($p) { " &
-            "$actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $p).Hash.ToLowerInvariant(); " &
-            "if ($actual -ne $expected) { " &
-              "throw ('SHA-256 mismatch for ' + $p + ': expected ' + $expected + ', got ' + $actual) " &
-            "} " &
-          "}; " &
-          "if (Test-Path -LiteralPath $dst -PathType Leaf) { Verify-File $dst; exit 0 }; " &
-          "$tmp=$dst + '.part.' + [IO.Path]::GetRandomFileName(); " &
-          "try { " &
-            "& curl.exe -fsSL --retry 3 " & protoFlag & "--create-dirs -o $tmp -- $url; " &
-            "if ($LASTEXITCODE -ne 0) { throw ('curl.exe exited with code ' + $LASTEXITCODE) }; " &
-            "Verify-File $tmp; " &
-            "Move-Item -Force -LiteralPath $tmp -Destination $dst " &
-          "} catch { " &
-            "Remove-Item -Force -ErrorAction SilentlyContinue -LiteralPath $tmp; " &
-            "if (Test-Path -LiteralPath $dst -PathType Leaf) { Verify-File $dst; exit 0 }; " &
-            "throw " &
-          "}"
-        )
+        "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File " &
+          quoteHostShell(fetchScript) & " " &
+          quoteHostShell(nativeArchive) & " " &
+          quoteHostShell(nativeUrl) & " " &
+          quoteHostShell(expectedSha256)
       else:
-        "sh -c 'dst=$1; url=$2; expected=$3; " &
-          "verify_file() { " &
-            "if command -v sha256sum >/dev/null 2>&1; then actual=$(sha256sum < \"$1\" | awk \"{print \\$1}\"); " &
-            "elif command -v shasum >/dev/null 2>&1; then actual=$(shasum -a 256 < \"$1\" | awk \"{print \\$1}\"); " &
-            "elif command -v openssl >/dev/null 2>&1; then actual=$(openssl dgst -sha256 -r < \"$1\" | awk \"{print \\$1}\"); " &
-            "else echo \"missing sha256sum, shasum, and openssl\" >&2; return 1; fi; " &
-            "actual=$(printf \"%s\" \"$actual\" | LC_ALL=C tr \"A-F\" \"a-f\"); " &
-            "if [ \"$actual\" != \"$expected\" ]; then " &
-              "echo \"SHA-256 mismatch for $1: expected $expected, got $actual\" >&2; return 1; " &
-            "fi; " &
-          "}; " &
-          "if [ -f \"$dst\" ]; then verify_file \"$dst\"; exit $?; fi; " &
-          "tmp=\"${dst}.part.$$\"; " &
-          "if curl -fsSL --retry 3 " & protoFlag & "--create-dirs -o \"$tmp\" -- \"$url\" && verify_file \"$tmp\" && mv -f \"$tmp\" \"$dst\"; then " &
-            "exit 0; " &
-          "else " &
-            "rm -f \"$tmp\"; [ -f \"$dst\" ] && verify_file \"$dst\"; exit $?; " &
-          "fi' sh " & quoteShellPosix(nativeArchive) & " " & quoteShellPosix(nativeUrl) & " " & quoteShellPosix(expectedSha256)
+        "sh " & quoteHostShell(fetchScript) & " " &
+          quoteHostShell(nativeArchive) & " " &
+          quoteHostShell(nativeUrl) & " " &
+          quoteHostShell(expectedSha256)
     fetched = gorgeEx(fetchAndVerify)
   when fetched.exitCode != 0 or not fileExists(nativeArchive):
     {.error: "eth_xmss_vrf failed to fetch/verify " & nativeUrl & ": " & fetched.output &
