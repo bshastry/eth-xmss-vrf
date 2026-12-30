@@ -45,8 +45,8 @@ jobs:
     with:
       ref: ${{ inputs.ref || github.ref }}
       dry_run: ${{ inputs.dry_run }}
-      shared_checkers: ${{ inputs.shared_checkers }}
-      shared_native: ${{ inputs.shared_native }}
+      shared_checkers: ${{ inputs.shared_checkers || false }}
+      shared_native: ${{ inputs.shared_native || false }}
 
   attach:
     name: Attach Nim native archives and checksums to GitHub Release
@@ -113,7 +113,24 @@ jobs:
           name: nim-package
           path: ${{ runner.temp }}/nim-package
 
-      - name: Publish checksum-pinned nim-v tag
+      - name: Verify release is published and push checksum-pinned nim-v tag
         env:
+          GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.ref || github.ref_name }}
-        run: sh bindings/nim/scripts/publish-nim-tag.sh "$TAG" "$RUNNER_TEMP/nim-package/eth-xmss-vrf-native-SHA256SUMS"
+        run: |
+          set -euo pipefail
+          tag="${TAG#refs/tags/}"
+          is_draft=$(gh release view "$tag" -R "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft')
+          if [ "$is_draft" != "false" ]; then
+            echo "ERROR: release '$tag' is still a draft; publish the GitHub Release before pushing nim-${tag}" >&2
+            exit 1
+          fi
+          published_sums="$RUNNER_TEMP/published-SHA256SUMS"
+          staged_sums="$RUNNER_TEMP/nim-package/eth-xmss-vrf-native-SHA256SUMS"
+          gh release download "$tag" -R "$GITHUB_REPOSITORY" \
+            -p eth-xmss-vrf-native-SHA256SUMS -O "$published_sums"
+          if ! cmp -s "$staged_sums" "$published_sums"; then
+            echo "ERROR: published eth-xmss-vrf-native-SHA256SUMS on '$tag' differs from staged build artifact" >&2
+            exit 1
+          fi
+          sh bindings/nim/scripts/publish-nim-tag.sh "$tag" "$staged_sums"

@@ -126,7 +126,8 @@ jobs:
     secrets: inherit
 
   # Push the checksum-pinned nim-vX.Y.Z tag only after publish-release makes the vX.Y.Z
-  # native archives publicly downloadable.
+  # native archives publicly downloadable, pinning from the trusted build artifact and
+  # verifying that the published release manifest matches it byte-for-byte.
   publish-nim-tag:
     needs: [release-please, publish-release]
     runs-on: ubuntu-latest
@@ -138,16 +139,26 @@ jobs:
           ref: ${{ needs.release-please.outputs.tag_name }}
           fetch-depth: 1
 
-      - name: Publish checksum-pinned nim-v tag
+      - uses: actions/download-artifact@v4
+        with:
+          name: nim-package
+          path: ${{ runner.temp }}/nim-package
+
+      - name: Verify published checksums against build artifact and push nim-v tag
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.release-please.outputs.tag_name }}
         run: |
           set -euo pipefail
-          sums="$RUNNER_TEMP/eth-xmss-vrf-native-SHA256SUMS"
+          staged_sums="$RUNNER_TEMP/nim-package/eth-xmss-vrf-native-SHA256SUMS"
+          published_sums="$RUNNER_TEMP/published-SHA256SUMS"
           gh release download "$TAG" -R "$GITHUB_REPOSITORY" \
-            -p eth-xmss-vrf-native-SHA256SUMS -O "$sums"
-          sh bindings/nim/scripts/publish-nim-tag.sh "$TAG" "$sums"
+            -p eth-xmss-vrf-native-SHA256SUMS -O "$published_sums"
+          if ! cmp -s "$staged_sums" "$published_sums"; then
+            echo "ERROR: published eth-xmss-vrf-native-SHA256SUMS on '$TAG' differs from staged build artifact" >&2
+            exit 1
+          fi
+          sh bindings/nim/scripts/publish-nim-tag.sh "$TAG" "$staged_sums"
 
   # PyPI Trusted Publishing rejects OIDC tokens minted from reusable workflows (`workflow_call`),
   # and releases created with GITHUB_TOKEN do not trigger `on: release` workflows. Dispatching
