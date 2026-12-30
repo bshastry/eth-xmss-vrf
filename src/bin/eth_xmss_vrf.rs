@@ -4,27 +4,30 @@
 //! `cache.bin` (tree cache for `SecretKey::from_cache_bytes`) into `--out <DIR>`, ready to be
 //! loaded by the Rust crate or any language binding.
 
+use std::cell::Cell;
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use eth_xmss_vrf::{KeygenOptions, SEED_LEN, Seed, vrf, xmss};
 use zeroize::{Zeroize, Zeroizing};
 
 const USAGE: &str = "\
 Usage:
-  eth-xmss-vrf xmss keygen --out <DIR> [--b <0..=32>] [--seed-file <PATH>] [--threads <N>] [--gpu] [--force]
-  eth-xmss-vrf vrf  keygen --out <DIR> [--first <u32> --last <u32>] [--seed-file <PATH>] [--threads <N>] [--gpu] [--force]
+  eth-xmss-vrf xmss keygen --out <DIR> [--b <0..=32>] [--seed-file <PATH>] [--threads <N>] [--progress | --no-progress] [--gpu] [--force]
+  eth-xmss-vrf vrf  keygen --out <DIR> [--first <u32> --last <u32>] [--seed-file <PATH>] [--threads <N>] [--progress | --no-progress] [--gpu] [--force]
 
 XMSS options:
   --out <DIR>         Output directory for seed.bin, public_key.bin, and cache.bin
   --b <0..=32>        Tree pruning height (2^b leaves; default: 32)
   --seed-file <PATH>  Read a 32-byte raw seed from PATH instead of generating one
   --threads <N>       CPU worker thread count (>= 1; default: available parallelism; not with --gpu)
+  --progress          Force progress updates on stderr (auto-enabled on TTY)
+  --no-progress       Disable progress updates on stderr
   --gpu               Use wgpu GPU acceleration (requires building with --features cli,gpu)
   --force             Overwrite existing files in --out sequentially (use a fresh --out directory for atomic cutover)
 
@@ -34,6 +37,8 @@ VRF options:
   --last <u32>        Last slot covered (inclusive; must be paired with --first)
   --seed-file <PATH>  Read a 32-byte raw seed from PATH instead of generating one
   --threads <N>       CPU worker thread count (>= 1; default: available parallelism; not with --gpu)
+  --progress          Force progress updates on stderr (auto-enabled on TTY)
+  --no-progress       Disable progress updates on stderr
   --gpu               Use wgpu GPU acceleration (requires building with --features cli,gpu)
   --force             Overwrite existing files in --out sequentially (use a fresh --out directory for atomic cutover)
 
@@ -43,6 +48,7 @@ struct CommonKeygenArgs {
     out_dir: PathBuf,
     seed_file: Option<PathBuf>,
     threads: Option<NonZeroUsize>,
+    progress: Option<bool>,
     gpu: bool,
     force: bool,
 }
@@ -52,6 +58,7 @@ struct CommonArgBuilder {
     out_dir: Option<PathBuf>,
     seed_file: Option<PathBuf>,
     threads: Option<NonZeroUsize>,
+    progress: Option<bool>,
     gpu: bool,
     force: bool,
 }
@@ -76,6 +83,8 @@ impl CommonArgBuilder {
                 let val = args.next().ok_or("--threads requires a positive integer")?;
                 self.threads = Some(parse_threads(&val)?);
             }
+            "--progress" => self.progress = Some(true),
+            "--no-progress" => self.progress = Some(false),
             "--gpu" => self.gpu = true,
             "--force" => self.force = true,
             "-h" | "--help" => {
@@ -96,6 +105,7 @@ impl CommonArgBuilder {
             out_dir,
             seed_file: self.seed_file,
             threads: self.threads,
+            progress: self.progress,
             gpu: self.gpu,
             force: self.force,
         })
@@ -129,6 +139,33 @@ fn cpu_threads(requested: Option<NonZeroUsize>) -> (NonZeroUsize, String) {
         format!("up to {threads} threads")
     };
     (threads, label)
+}
+
+fn format_duration(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs >= 3600 {
+        format!("{}h{:02}m{:02}s", secs / 3600, (secs % 3600) / 60, secs % 60)
+    } else if secs >= 60 {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+fn format_progress(done: u64, total: u64, elapsed: Duration) -> String {
+    let percent = if total == 0 {
+        100.0
+    } else {
+        (done as f64 * 100.0 / total as f64).min(100.0)
+    };
+    let elapsed_str = format_duration(elapsed);
+    if done > 0 && done < total {
+        let remaining_secs = elapsed.as_secs_f64() * (total - done) as f64 / done as f64;
+        let eta_str = format_duration(Duration::from_secs_f64(remaining_secs.max(0.0)));
+        format!("Progress: {percent:5.1}% (elapsed {elapsed_str}, eta ~{eta_str})")
+    } else {
+        format!("Progress: {percent:5.1}% (elapsed {elapsed_str})")
+    }
 }
 
 fn parse_xmss_keygen_args(mut args: impl Iterator<Item = String>) -> Result<XmssKeygenArgs, String> {
@@ -437,7 +474,7 @@ struct GeneratedKey {
 fn run_keygen_pipeline(
     scheme: &str,
     common: &CommonKeygenArgs,
-    generate: impl FnOnce(&Seed) -> Result<GeneratedKey, String>,
+    generate: impl FnOnce(&Seed, KeygenOptions<'_>) -> Result<GeneratedKey, String>,
 ) -> Result<(), String> {
     #[cfg(not(feature = "gpu"))]
     if common.gpu {
@@ -454,8 +491,29 @@ fn run_keygen_pipeline(
         None => random_seed()?,
     };
 
+    let is_tty = std::io::stderr().is_terminal();
+    let show_progress = common.progress.unwrap_or(is_tty);
+    let printed_progress = Cell::new(false);
     let start = Instant::now();
-    let generated = generate(&seed)?;
+    let mut options = KeygenOptions::new();
+    if show_progress {
+        options = options.with_progress(|done, total| {
+            let line = format_progress(done, total, start.elapsed());
+            if is_tty {
+                eprint!("\r{line}\x1b[K");
+                let _ = std::io::stderr().flush();
+            } else {
+                eprintln!("{line}");
+            }
+            printed_progress.set(true);
+        });
+    }
+
+    let generated = generate(&seed, options);
+    if is_tty && printed_progress.get() {
+        eprintln!();
+    }
+    let generated = generated?;
     let elapsed = start.elapsed();
     drop(seed);
 
@@ -480,7 +538,7 @@ fn run_keygen_pipeline(
 }
 
 fn run_xmss_keygen(args: XmssKeygenArgs) -> Result<(), String> {
-    run_keygen_pipeline("xmss", &args.common, |seed| {
+    run_keygen_pipeline("xmss", &args.common, |seed, options| {
         let key = if args.common.gpu {
             #[cfg(feature = "gpu")]
             {
@@ -492,7 +550,8 @@ fn run_xmss_keygen(args: XmssKeygenArgs) -> Result<(), String> {
                     gpu.adapter_name(),
                     gpu.backend_name()
                 );
-                xmss::SecretKey::from_seed_gpu(&gpu, seed, args.b).map_err(|e| e.to_string())?
+                xmss::SecretKey::from_seed_gpu_with_options(&gpu, seed, args.b, options)
+                    .map_err(|e| e.to_string())?
             }
             #[cfg(not(feature = "gpu"))]
             unreachable!("checked before pipeline start")
@@ -502,12 +561,8 @@ fn run_xmss_keygen(args: XmssKeygenArgs) -> Result<(), String> {
                 "Generating leanXMSS key (b={}, 2^{} leaves) on CPU ({label})...",
                 args.b, args.b
             );
-            xmss::SecretKey::from_seed_with_options(
-                seed,
-                args.b,
-                KeygenOptions::new().with_threads(threads),
-            )
-            .map_err(|e| e.to_string())?
+            xmss::SecretKey::from_seed_with_options(seed, args.b, options.with_threads(threads))
+                .map_err(|e| e.to_string())?
         };
         Ok(GeneratedKey {
             seed: Zeroizing::new(key.to_bytes()),
@@ -520,7 +575,7 @@ fn run_xmss_keygen(args: XmssKeygenArgs) -> Result<(), String> {
 }
 
 fn run_vrf_keygen(args: VrfKeygenArgs) -> Result<(), String> {
-    run_keygen_pipeline("vrf", &args.common, |seed| {
+    run_keygen_pipeline("vrf", &args.common, |seed, options| {
         let key = if args.common.gpu {
             #[cfg(feature = "gpu")]
             {
@@ -532,8 +587,13 @@ fn run_vrf_keygen(args: VrfKeygenArgs) -> Result<(), String> {
                     gpu.adapter_name(),
                     gpu.backend_name()
                 );
-                vrf::SecretKey::from_seed_gpu(&gpu, seed, args.first..=args.last)
-                    .map_err(|e| e.to_string())?
+                vrf::SecretKey::from_seed_gpu_with_options(
+                    &gpu,
+                    seed,
+                    args.first..=args.last,
+                    options,
+                )
+                .map_err(|e| e.to_string())?
             }
             #[cfg(not(feature = "gpu"))]
             unreachable!("checked before pipeline start")
@@ -546,7 +606,7 @@ fn run_vrf_keygen(args: VrfKeygenArgs) -> Result<(), String> {
             vrf::SecretKey::from_seed_with_options(
                 seed,
                 args.first..=args.last,
-                KeygenOptions::new().with_threads(threads),
+                options.with_threads(threads),
             )
             .map_err(|e| e.to_string())?
         };
@@ -718,6 +778,7 @@ mod tests {
                 out_dir: out_dir.clone(),
                 seed_file: Some(seed_file),
                 threads: NonZeroUsize::new(1),
+                progress: Some(false),
                 gpu: false,
                 force: false,
             },
@@ -740,15 +801,28 @@ mod tests {
             xs.iter().copied().map(str::to_owned)
         }
 
-        let xmss = parse_xmss_keygen_args(mk(&["--out", "/tmp/x", "--b", "11", "--threads", "2"]))
-            .unwrap();
+        let xmss = parse_xmss_keygen_args(mk(&[
+            "--out", "/tmp/x", "--b", "11", "--threads", "2", "--progress",
+        ]))
+        .unwrap();
         assert_eq!(xmss.common.threads, NonZeroUsize::new(2));
+        assert_eq!(xmss.common.progress, Some(true));
+
+        let xmss_no_progress = parse_xmss_keygen_args(mk(&[
+            "--out", "/tmp/x", "--progress", "--no-progress",
+        ]))
+        .unwrap();
+        assert_eq!(xmss_no_progress.common.progress, Some(false));
+
+        let xmss_default = parse_xmss_keygen_args(mk(&["--out", "/tmp/x"])).unwrap();
+        assert_eq!(xmss_default.common.progress, None);
 
         let vrf = parse_vrf_keygen_args(mk(&[
-            "--out", "/tmp/v", "--first", "0", "--last", "10", "--threads", "2",
+            "--out", "/tmp/v", "--first", "0", "--last", "10", "--threads", "2", "--progress",
         ]))
         .unwrap();
         assert_eq!(vrf.common.threads, NonZeroUsize::new(2));
+        assert_eq!(vrf.common.progress, Some(true));
 
         for zero in [
             parse_xmss_keygen_args(mk(&["--out", "/tmp/x", "--threads", "0"])).err(),
@@ -763,5 +837,29 @@ mod tests {
         }
         assert!(parse_xmss_keygen_args(mk(&["--out", "/tmp/x", "--gpu", "--threads", "2"])).is_err());
         assert!(parse_vrf_keygen_args(mk(&["--out", "/tmp/v", "--gpu", "--threads", "2"])).is_err());
+    }
+
+    #[test]
+    fn format_progress_reports_percent_elapsed_and_eta() {
+        assert_eq!(
+            format_progress(0, 100, Duration::from_secs(0)),
+            "Progress:   0.0% (elapsed 0s)"
+        );
+        assert_eq!(
+            format_progress(25, 100, Duration::from_secs(10)),
+            "Progress:  25.0% (elapsed 10s, eta ~30s)"
+        );
+        assert_eq!(
+            format_progress(1, 2, Duration::from_secs(3665)),
+            "Progress:  50.0% (elapsed 1h01m05s, eta ~1h01m05s)"
+        );
+        assert_eq!(
+            format_progress(100, 100, Duration::from_secs(90)),
+            "Progress: 100.0% (elapsed 1m30s)"
+        );
+        assert_eq!(
+            format_progress(0, 0, Duration::from_secs(0)),
+            "Progress: 100.0% (elapsed 0s)"
+        );
     }
 }
