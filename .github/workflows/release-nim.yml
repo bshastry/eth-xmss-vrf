@@ -35,17 +35,21 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-nim-${{ inputs.ref || github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
     uses: ./.github/workflows/release-nim-build.yml
     with:
       ref: ${{ inputs.ref || github.ref }}
       dry_run: ${{ inputs.dry_run }}
-      shared_checkers: ${{ inputs.shared_checkers }}
-      shared_native: ${{ inputs.shared_native }}
+      shared_checkers: ${{ inputs.shared_checkers || false }}
+      shared_native: ${{ inputs.shared_native || false }}
 
   attach:
-    name: Attach Nim native archives to GitHub Release
+    name: Attach Nim native archives and checksums to GitHub Release
     needs: build
     if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
@@ -57,10 +61,76 @@ jobs:
           name: nim-package
           path: nim-package
 
-      - name: Upload native archives to GitHub Release
+      - name: Verify checksums and upload native archives to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RAW_TAG: ${{ inputs.ref || github.ref_name }}
+        run: |
+          set -euo pipefail
+          tag="${RAW_TAG#refs/tags/}"
+          (cd nim-package && sha256sum -c eth-xmss-vrf-native-SHA256SUMS)
+
+          existing=$(gh release view "$tag" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          to_upload=()
+          verify_dir=$(mktemp -d)
+          trap 'rm -rf "$verify_dir"' EXIT
+
+          for file in nim-package/eth-xmss-vrf-native-*.a nim-package/eth-xmss-vrf-native-SHA256SUMS; do
+            name=$(basename -- "$file")
+            if printf '%s\n' "$existing" | grep -Fxq "$name"; then
+              gh release download "$tag" -R "$GITHUB_REPOSITORY" -p "$name" -O "$verify_dir/$name"
+              if ! cmp -s "$file" "$verify_dir/$name"; then
+                echo "ERROR: existing release asset '$name' on '$tag' differs from staged file; refusing to overwrite" >&2
+                exit 1
+              fi
+              echo "verified identical existing release asset: $name"
+            else
+              to_upload+=("$file")
+            fi
+          done
+
+          if [ "${#to_upload[@]}" -gt 0 ]; then
+            gh release upload "$tag" -R "$GITHUB_REPOSITORY" "${to_upload[@]}"
+          fi
+
+  publish-tag:
+    name: Publish checksum-pinned nim-v tag
+    needs: attach
+    # When called from release-please.yml, release-please runs publish-nim-tag after
+    # publish-release so nim-vX.Y.Z is never public while vX.Y.Z is still a draft.
+    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 1
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: nim-package
+          path: ${{ runner.temp }}/nim-package
+
+      - name: Verify release is published and push checksum-pinned nim-v tag
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.ref || github.ref_name }}
         run: |
           set -euo pipefail
-          gh release upload "${TAG#refs/tags/}" -R "$GITHUB_REPOSITORY" nim-package/eth-xmss-vrf-native-*.a --clobber
+          tag="${TAG#refs/tags/}"
+          is_draft=$(gh release view "$tag" -R "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft')
+          if [ "$is_draft" != "false" ]; then
+            echo "ERROR: release '$tag' is still a draft; publish the GitHub Release before pushing nim-${tag}" >&2
+            exit 1
+          fi
+          published_sums="$RUNNER_TEMP/published-SHA256SUMS"
+          staged_sums="$RUNNER_TEMP/nim-package/eth-xmss-vrf-native-SHA256SUMS"
+          gh release download "$tag" -R "$GITHUB_REPOSITORY" \
+            -p eth-xmss-vrf-native-SHA256SUMS -O "$published_sums"
+          if ! cmp -s "$staged_sums" "$published_sums"; then
+            echo "ERROR: published eth-xmss-vrf-native-SHA256SUMS on '$tag' differs from staged build artifact" >&2
+            exit 1
+          fi
+          sh bindings/nim/scripts/publish-nim-tag.sh "$tag" "$staged_sums"

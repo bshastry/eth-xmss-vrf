@@ -109,6 +109,7 @@ jobs:
               "eth-xmss-vrf-native-aarch64-linux-gnu.a",
               "eth-xmss-vrf-native-universal-macos.a",
               "eth-xmss-vrf-native-x86_64-windows-gnu.a",
+              "eth-xmss-vrf-native-SHA256SUMS",
               "eth-xmss-vrf-zig-\($version).tar.gz"
             ] | sort)
           ' || { echo "::error::Expected a draft for $TAG with the complete set of release assets"; exit 1; }
@@ -123,6 +124,41 @@ jobs:
       ref: ${{ needs.release-please.outputs.tag_name }}
       dry_run: false
     secrets: inherit
+
+  # Push the checksum-pinned nim-vX.Y.Z tag only after publish-release makes the vX.Y.Z
+  # native archives publicly downloadable, pinning from the trusted build artifact and
+  # verifying that the published release manifest matches it byte-for-byte.
+  publish-nim-tag:
+    needs: [release-please, publish-release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release-please.outputs.tag_name }}
+          fetch-depth: 1
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: nim-package
+          path: ${{ runner.temp }}/nim-package
+
+      - name: Verify published checksums against build artifact and push nim-v tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release-please.outputs.tag_name }}
+        run: |
+          set -euo pipefail
+          staged_sums="$RUNNER_TEMP/nim-package/eth-xmss-vrf-native-SHA256SUMS"
+          published_sums="$RUNNER_TEMP/published-SHA256SUMS"
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" \
+            -p eth-xmss-vrf-native-SHA256SUMS -O "$published_sums"
+          if ! cmp -s "$staged_sums" "$published_sums"; then
+            echo "ERROR: published eth-xmss-vrf-native-SHA256SUMS on '$TAG' differs from staged build artifact" >&2
+            exit 1
+          fi
+          sh bindings/nim/scripts/publish-nim-tag.sh "$TAG" "$staged_sums"
 
   # PyPI Trusted Publishing rejects OIDC tokens minted from reusable workflows (`workflow_call`),
   # and releases created with GITHUB_TOKEN do not trigger `on: release` workflows. Dispatching

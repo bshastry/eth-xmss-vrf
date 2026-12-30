@@ -19,7 +19,7 @@ taskRequires "test", "unittest2"
 task test, "Run the tests under refc and orc":
   var archive = ""
   for param in commandLineParams:
-    if param.startsWith("-d:ethXmssVrfNative") or param.startsWith("--define:ethXmssVrfNative"):
+    if param.startsWith("-d:ethXmssVrf") or param.startsWith("--define:ethXmssVrf"):
       archive.add " " & quoteShell(param)
   for mm in ["refc", "orc"]:
     exec "nim c -r -d:release --mm:" & mm & archive & " --nimcache:nimcache/" & mm &

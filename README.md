@@ -93,9 +93,11 @@ dependencies {
 
 <!-- x-release-please-start-version -->
 ```nim
-requires "https://github.com/ethereum/eth-xmss-vrf?subdir=bindings/nim#v0.4.1"
+requires "https://github.com/ethereum/eth-xmss-vrf?subdir=bindings/nim#nim-v0.4.1"
 ```
 <!-- x-release-please-end -->
+
+(`#nim-v<version>` checksum-pinned tags begin with the next release; `#v0.4.1` uses the legacy unverified archive downloader unless you pass `-d:ethXmssVrfNativeDir=DIR`.)
 
 ### Zig
 

@@ -285,6 +285,8 @@ jobs:
       - name: Test
         working-directory: bindings/nim
         run: nimble test -y -d:ethXmssVrfNativeDir="$GITHUB_WORKSPACE/staged-native"
+      - name: Test native archive SHA-256 verification
+        run: sh bindings/nim/scripts/test-abi-verification.sh "$GITHUB_WORKSPACE/staged-native"
       - name: Upload Linux Nim test executable for ELF verification
         uses: actions/upload-artifact@v4
         with:
