@@ -66,8 +66,9 @@ jobs:
           name: nim-package
           path: nim-package
 
-      - name: Verify staged checksums and prepare immutable nim-v tag
+      - name: Upload native archives and push pinned nim-v tag
         env:
+          GH_TOKEN: ${{ github.token }}
           RAW_TAG: ${{ inputs.ref || github.ref_name }}
         run: |
           set -euo pipefail
@@ -75,7 +76,6 @@ jobs:
           nim_tag="nim-${tag}"
 
           (cd nim-package && sha256sum -c eth-xmss-vrf-native-SHA256SUMS)
-
           if [ -n "$(git ls-remote --tags origin "refs/tags/${nim_tag}")" ]; then
             echo "ERROR: tag '${nim_tag}' already exists; refusing to overwrite release tag" >&2
             exit 1
@@ -95,42 +95,7 @@ jobs:
           git commit -m "chore(nim): pin native archive SHA-256 checksums for ${tag}" -- bindings/nim/eth_xmss_vrf/abi.nim
           git tag -a "${nim_tag}" -m "Nim bindings for ${tag} with pinned native archive SHA-256 checksums"
 
-      - name: Upload immutable native archives and checksums to GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RAW_TAG: ${{ inputs.ref || github.ref_name }}
-        run: |
-          set -euo pipefail
-          tag="${RAW_TAG#refs/tags/}"
-          existing=$(gh release view "$tag" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
-          to_upload=()
-          verify_dir=$(mktemp -d)
-          trap 'rm -rf "$verify_dir"' EXIT
-
-          for file in nim-package/eth-xmss-vrf-native-*.a nim-package/eth-xmss-vrf-native-SHA256SUMS; do
-            name=$(basename -- "$file")
-            if printf '%s\n' "$existing" | grep -Fxq "$name"; then
-              gh release download "$tag" -R "$GITHUB_REPOSITORY" -p "$name" -O "$verify_dir/$name"
-              expected_sha=$(sha256sum < "$file" | awk '{print $1}')
-              existing_sha=$(sha256sum < "$verify_dir/$name" | awk '{print $1}')
-              if [ "$expected_sha" != "$existing_sha" ]; then
-                echo "ERROR: existing release asset '$name' on '$tag' has digest $existing_sha, expected $expected_sha; refusing to overwrite" >&2
-                exit 1
-              fi
-              echo "asset '$name' already uploaded with matching sha256=$expected_sha; skipping"
-            else
-              to_upload+=("$file")
-            fi
-          done
-
-          if [ "${#to_upload[@]}" -gt 0 ]; then
-            gh release upload "$tag" -R "$GITHUB_REPOSITORY" "${to_upload[@]}"
-          fi
-
-      - name: Push immutable nim-v tag
-        env:
-          RAW_TAG: ${{ inputs.ref || github.ref_name }}
-        run: |
-          set -euo pipefail
-          tag="${RAW_TAG#refs/tags/}"
-          git push origin "refs/tags/nim-${tag}"
+          gh release upload "$tag" -R "$GITHUB_REPOSITORY" \
+            nim-package/eth-xmss-vrf-native-*.a \
+            nim-package/eth-xmss-vrf-native-SHA256SUMS
+          git push origin "refs/tags/${nim_tag}"

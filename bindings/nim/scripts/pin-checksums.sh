@@ -1,6 +1,5 @@
 #!/bin/sh
-# Embed per-target SHA-256 digests from an eth-xmss-vrf-native-SHA256SUMS manifest into
-# bindings/nim/eth_xmss_vrf/abi.nim.
+# Embed per-target SHA-256 digests from eth-xmss-vrf-native-SHA256SUMS into bindings/nim/eth_xmss_vrf/abi.nim.
 set -eu
 export LC_ALL=C
 
@@ -11,66 +10,45 @@ fi
 
 sums_file=$1
 abi_file=$2
-
-if [ ! -f "$sums_file" ]; then
-    echo "ERROR: missing checksum manifest $sums_file" >&2
-    exit 1
-fi
-if [ ! -f "$abi_file" ]; then
-    echo "ERROR: missing abi.nim at $abi_file" >&2
-    exit 1
-fi
+test -s "$sums_file" || { echo "ERROR: missing or empty $sums_file" >&2; exit 1; }
+test -f "$abi_file" || { echo "ERROR: missing $abi_file" >&2; exit 1; }
 
 tmp="${abi_file}.pin.$$"
-trap 'rm -f "$tmp" "${tmp}.next"' EXIT
-cp "$abi_file" "$tmp"
+trap 'rm -f "$tmp"' EXIT
 
-for target in x86_64-linux-gnu aarch64-linux-gnu universal-macos x86_64-windows-gnu; do
-    filename="eth-xmss-vrf-native-$target.a"
-    digest=$(awk -v f="$filename" 'NF == 2 && $2 == f {print tolower($1)}' "$sums_file")
-    count=$(printf '%s\n' "$digest" | awk 'NF {c++} END {print c+0}')
-    if [ "$count" -ne 1 ]; then
-        echo "ERROR: expected exactly 1 checksum entry for $filename, got $count" >&2
-        exit 1
-    fi
-    case "$digest" in
-        *[!0-9a-f]*)
-            echo "ERROR: non-hex SHA-256 for $filename: $digest" >&2
-            exit 1
-            ;;
-    esac
-    if [ "${#digest}" -ne 64 ]; then
-        echo "ERROR: invalid SHA-256 length for $filename: $digest" >&2
-        exit 1
-    fi
-
-    marker="# eth-xmss-vrf-sha256: $target"
-    if ! grep -Fq "$marker" "$tmp"; then
-        echo "ERROR: missing checksum marker '$marker' in $abi_file" >&2
-        exit 1
-    fi
-
-    awk -v m="$marker" -v d="$digest" '
-        index($0, m) > 0 {
-            if (sub(/"[0-9a-fA-F]*"/, "\"" d "\"") != 1) {
-                exit 2
+awk '
+    NR == FNR {
+        if (NF == 2 && $2 ~ /^eth-xmss-vrf-native-(x86_64-linux-gnu|aarch64-linux-gnu|universal-macos|x86_64-windows-gnu)\.a$/) {
+            d = tolower($1)
+            if (length(d) != 64 || d ~ /[^0-9a-f]/) {
+                print "ERROR: invalid SHA-256 for " $2 > "/dev/stderr"; err = 1; exit 1
             }
-            replaced++
+            t = $2; sub(/^eth-xmss-vrf-native-/, "", t); sub(/\.a$/, "", t)
+            if (t in sha) {
+                print "ERROR: duplicate entry for " $2 > "/dev/stderr"; err = 1; exit 1
+            }
+            sha[t] = d
         }
-        { print }
-        END {
-            if (replaced != 1) {
-                exit 1
+        next
+    }
+    /# eth-xmss-vrf-sha256: / {
+        t = $0; sub(/^.*# eth-xmss-vrf-sha256: /, "", t)
+        if (!(t in sha) || sub(/"[0-9a-fA-F]*"/, "\"" sha[t] "\"") != 1) {
+            print "ERROR: bad checksum marker line: " $0 > "/dev/stderr"; err = 1; exit 1
+        }
+        seen[t]++
+    }
+    { print }
+    END {
+        if (err) exit err
+        split("x86_64-linux-gnu aarch64-linux-gnu universal-macos x86_64-windows-gnu", targets)
+        for (i in targets) {
+            if (seen[targets[i]] != 1) {
+                print "ERROR: expected 1 pinned marker for " targets[i] > "/dev/stderr"; exit 1
             }
         }
-    ' "$tmp" > "${tmp}.next"
-    mv -f "${tmp}.next" "$tmp"
-done
-
-if grep -Eq '"" # eth-xmss-vrf-sha256:' "$tmp"; then
-    echo "ERROR: unpinned checksum placeholder remains in $abi_file" >&2
-    exit 1
-fi
+    }
+' "$sums_file" "$abi_file" > "$tmp"
 
 mv -f "$tmp" "$abi_file"
 trap - EXIT

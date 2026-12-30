@@ -41,8 +41,7 @@ linker so the formally verified assembly bytes are preserved.
 ### Offline builds and custom native archives
 
 - Pass `-d:ethXmssVrfNativeDir=/path/to/dir` (a directory containing `libeth_xmss_vrf_native.a`)
-  for offline/read-only environments, custom targets, or locally built archives. Combine with
-  `-d:ethXmssVrfNativeSha256=<64-hex>` to verify the local archive's SHA-256 digest before linking.
+  for offline/read-only environments, custom targets, or locally built archives.
 - Pass `-d:ethXmssVrfNativeUrl=https://...` to override the download base URL (non-HTTPS URLs
   require `-d:ethXmssVrfAllowInsecureUrl`), and `-d:ethXmssVrfNativeSha256=<64-hex>` to override
   the expected archive SHA-256 digest.
