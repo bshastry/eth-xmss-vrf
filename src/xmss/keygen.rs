@@ -11,15 +11,13 @@ use core::ops::RangeInclusive;
 
 use zeroize::Zeroizing;
 
-use super::primitives::{
-    ADRS_KEYS, ADRS_SURROGATE, ADRS_WOTS_PRF, adrs, chain_adrs, node_adrs, truncate, wots_pk_adrs,
-};
+use super::fused::{wots_leaves_fused, xmss_merkle_nodes};
+use super::primitives::{ADRS_KEYS, ADRS_SURROGATE, ADRS_WOTS_PRF, adrs};
 use super::verify::PublicKey;
 use super::{
-    Adrs, CHAIN_LEN, Digest, LOG_LIFETIME, LeafIndex, N, PREFIX_LEN, PUBLIC_PARAM_LEN,
-    PublicParam, SEED_LEN, SEED_TAG, Seed, V,
+    Adrs, Digest, LOG_LIFETIME, LeafIndex, N, PUBLIC_PARAM_LEN, PublicParam, SEED_TAG, Seed, V,
 };
-use crate::keccak::{OUT_LEN, hash_many, shake256, shake256_many, wipe};
+use crate::keccak::{shake256, wipe};
 #[cfg(feature = "gpu")]
 use crate::keygen::{BatchProgress, verify_gpu_nodes};
 use crate::keygen::par_fill_vec;
@@ -273,8 +271,7 @@ impl Tree {
     ) -> Result<Self, Error> {
         let (cached, mut progress) =
             par_fill_vec(cached_nodes(log_lifetime), 1, [0u8; N], options, |chunk_idx, dst| {
-                dst[0] = subtree(pp, seed, log_lifetime, (chunk_idx as u32) << CACHED_LEVEL)
-                    [CACHED_LEVEL][0];
+                dst[0] = cached_subtree_root(pp, seed, log_lifetime, (chunk_idx as u32) << CACHED_LEVEL);
             })?;
         progress.check_cancelled()?;
         let tree = Self::from_cached_level(pp, seed, log_lifetime, cached);
@@ -366,6 +363,37 @@ pub(super) fn subtree(
     build_levels(pp, seed, first, 0, CACHED_LEVEL, base)
 }
 
+/// Computes the level-`CACHED_LEVEL` root for the subtree starting at `first` without retaining
+/// intermediate levels for full subtrees (`log_lifetime >= CACHED_LEVEL`).
+fn cached_subtree_root(
+    pp: &PublicParam,
+    seed: &Seed,
+    log_lifetime: u32,
+    first: LeafIndex,
+) -> Digest {
+    if (log_lifetime as usize) < CACHED_LEVEL {
+        return subtree(pp, seed, log_lifetime, first)[CACHED_LEVEL][0];
+    }
+    let leaf_count = 1usize << CACHED_LEVEL;
+    let mut nodes = vec![[0u8; N]; leaf_count];
+    wots_leaves_fused(pp, seed, first, &mut nodes);
+    let mut parents = vec![[0u8; N]; leaf_count / 2];
+    let mut count = leaf_count;
+    for level in 1..=CACHED_LEVEL {
+        let parent_count = count / 2;
+        xmss_merkle_nodes(
+            pp,
+            level as u32,
+            first >> level,
+            &nodes[..count],
+            &mut parents[..parent_count],
+        );
+        core::mem::swap(&mut nodes, &mut parents);
+        count = parent_count;
+    }
+    nodes[0]
+}
+
 /// Builds tree levels `from..=to` upward from `base` (nodes at `from`, starting at `first`).
 fn build_levels(
     pp: &PublicParam,
@@ -380,12 +408,22 @@ fn build_levels(
         let below = levels.last().unwrap();
         let first_below = first >> (level - 1 - from);
         let first_here = first >> (level - from);
-        let parent_count = below.len().div_ceil(2) as u32;
-        let child = |c| node_or_surrogate(pp, seed, below, first_below, level - 1, c);
-
-        let inputs = (first_here..first_here + parent_count)
-            .map(|j| (node_adrs(level, j), [child(2 * j), child(2 * j + 1)]));
-        levels.push(th_many(pp, inputs));
+        let parent_count = below.len().div_ceil(2);
+        let mut parents = vec![[0u8; N]; parent_count];
+        if first_below & 1 == 0 && below.len() == parent_count * 2 {
+            // Complete level: children are already contiguous in `below`, avoiding an extra copy
+            // (80 MiB at b=32).
+            xmss_merkle_nodes(pp, level as u32, first_here, below, &mut parents);
+        } else {
+            let mut pair = [[0u8; N]; 2];
+            for (i, dst) in parents.iter_mut().enumerate() {
+                let j = first_here + i as u32;
+                pair[0] = node_or_surrogate(pp, seed, below, first_below, level - 1, 2 * j);
+                pair[1] = node_or_surrogate(pp, seed, below, first_below, level - 1, 2 * j + 1);
+                xmss_merkle_nodes(pp, level as u32, j, &pair, core::slice::from_mut(dst));
+            }
+        }
+        levels.push(parents);
     }
     levels
 }
@@ -414,49 +452,17 @@ fn surrogate(pp: &PublicParam, seed: &Seed, level: usize, j: u32) -> Digest {
 // Batched WOTS+C leaf generation
 // ---------------------------------------------------------------------------
 
-/// Computes `n` consecutive WOTS Merkle leaves starting at `first`, batching secret derivation,
-/// chain steps, and public key compression across all `n` leaves.
+/// Computes `n` consecutive WOTS Merkle leaves starting at `first`, fusing secret derivation,
+/// chain steps, and public key compression in L1 cache.
 fn wots_public_leaves(
     pp: &PublicParam,
     seed: &Seed,
     first: LeafIndex,
     n: usize,
 ) -> Vec<Digest> {
-    let mut values = wots_secrets_many(pp, seed, first, n);
-    for step in 0..CHAIN_LEN - 1 {
-        let inputs = values.iter().enumerate().map(|(idx, &val)| {
-            let leaf = first + (idx / V) as u32;
-            let chain_idx = idx % V;
-            (chain_adrs(leaf, chain_idx, step), [val])
-        });
-        values = Zeroizing::new(th_many(pp, inputs));
-    }
-
-    let pk_inputs = values
-        .as_chunks::<V>()
-        .0
-        .iter()
-        .enumerate()
-        .map(|(k, &ends)| (wots_pk_adrs(first + k as u32), ends));
-    th_many(pp, pk_inputs)
-}
-
-fn wots_secrets_many(
-    pp: &PublicParam,
-    seed: &Seed,
-    first: LeafIndex,
-    n: usize,
-) -> Zeroizing<Vec<Digest>> {
-    const INPUT_LEN: usize = PREFIX_LEN + SEED_LEN;
-    let mut inputs = Zeroizing::new(Vec::with_capacity(n * INPUT_LEN));
-    for k in 0..n as u32 {
-        inputs.extend_from_slice(pp);
-        inputs.extend_from_slice(&adrs(ADRS_WOTS_PRF, first + k, 0, 0));
-        inputs.extend_from_slice(seed);
-    }
-    let mut out = Zeroizing::new(vec![[0u8; N]; n * V]);
-    shake256_many(&inputs, INPUT_LEN, out.as_flattened_mut(), V * N);
-    out
+    let mut leaves = vec![[0u8; N]; n];
+    wots_leaves_fused(pp, seed, first, &mut leaves);
+    leaves
 }
 
 /// Derives the `v` WOTS chain secrets for leaf `e` directly into `out` (caller wipes `out`).
@@ -494,28 +500,10 @@ fn secrets(pp: &PublicParam, seed: &Seed, a: &Adrs, out: &mut [Digest]) {
     shake256(&[pp, a, seed], out.as_flattened_mut());
 }
 
-/// Batched `th_digests` over many equal-sized inputs (`K` digests each), wiping all intermediate
-/// input/output buffers before returning.
-fn th_many<const K: usize>(
-    pp: &PublicParam,
-    inputs: impl ExactSizeIterator<Item = (Adrs, [Digest; K])>,
-) -> Vec<Digest> {
-    let input_len = PREFIX_LEN + K * N;
-    let mut data = Zeroizing::new(Vec::with_capacity(inputs.len() * input_len));
-    for (a, values) in inputs {
-        data.extend_from_slice(pp);
-        data.extend_from_slice(&a);
-        data.extend_from_slice(values.as_flattened());
-    }
-    let count = data.len() / input_len;
-    let mut wide = Zeroizing::new(vec![[0u8; OUT_LEN]; count]);
-    hash_many(&data, input_len, wide.as_flattened_mut());
-    wide.iter().map(|&digest| truncate(digest)).collect()
-}
-
 #[cfg(test)]
 mod tests {
-    use super::super::primitives::{ADRS_CHAIN, chain, node, th_digests, wots_pk};
+    use super::super::primitives::{chain, node, wots_pk};
+    use super::super::{CHAIN_LEN, MESSAGE_LEN, SEED_LEN};
     use super::*;
 
     fn one_key_leaf(pp: &PublicParam, seed: &Seed, e: LeafIndex) -> Digest {
@@ -534,18 +522,6 @@ mod tests {
             let child = |c| by_the_rule(pp, seed, b, level - 1, c);
             node(pp, level, j, &[child(2 * j), child(2 * j + 1)])
         }
-    }
-
-    #[test]
-    fn th_many_is_th() {
-        let pp = [3; PUBLIC_PARAM_LEN];
-        let inputs = (0..70u8).map(|i| (adrs(ADRS_CHAIN, i.into(), 0, 0), [[i; N], [!i; N]]));
-        let digests = th_many(&pp, inputs.clone());
-        assert_eq!(
-            digests,
-            Vec::from_iter(inputs.map(|(a, values)| th_digests(&pp, &a, &values)))
-        );
-        assert_eq!(digests.capacity(), digests.len());
     }
 
     #[test]
@@ -604,5 +580,29 @@ mod tests {
         assert_eq!(err, Error::Cancelled);
         assert_eq!(checks, 2);
         assert!(!saw_final);
+    }
+
+    #[test]
+    fn xmss_keygen_succeeds_on_constrained_stack() {
+        let seed = [0x66; SEED_LEN];
+        let msg = [0x33u8; MESSAGE_LEN];
+
+        let (pk, sig) = std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let sk = SecretKey::from_seed_with_options(
+                    &seed,
+                    10,
+                    KeygenOptions::new().with_threads(core::num::NonZeroUsize::new(1).unwrap()),
+                )
+                .unwrap();
+                let pk = sk.public_key();
+                let sig = sk.sign(&msg, 777).unwrap();
+                (pk, sig)
+            })
+            .expect("spawn constrained-stack thread")
+            .join()
+            .expect("xmss keygen on 128 KiB stack");
+        pk.verify(&msg, &sig).unwrap();
     }
 }
