@@ -2,6 +2,7 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
 const test = require('node:test')
+const { Worker } = require('node:worker_threads')
 
 const exv = require('../index.js')
 
@@ -169,6 +170,100 @@ test('VRF known answers verify, reload cache, and all reject vectors fail', asyn
     const proof = Buffer.from(proofHex, 'hex')
     assert.equal(exv.vrfVerify(pk, slot, proof), false, `expected VRF reject for ${name}`)
   }
+})
+
+test('XMSS and VRF verify SharedArrayBuffer-backed views safely', async () => {
+  const [pkHex, sigHex] = fs.readFileSync(KNOWN_ANSWER, 'utf8').trim().split(/\s+/)
+  const pkBytes = Buffer.from(pkHex, 'hex')
+  const msgBytes = Buffer.from(Array.from({ length: exv.XMSS_MESSAGE_LEN }, (_, i) => (7 * i + 3) % 256))
+  const sigBytes = Buffer.from(sigHex, 'hex')
+
+  const vrfFirstLine = fs
+    .readFileSync(path.join(REPO_ROOT, 'tests', 'lean_vrf', 'known_answer.hex'), 'utf8')
+    .trim()
+    .split('\n')[0]
+  const [, , , , slotS, vrfPkHex, vrfProofHex] = vrfFirstLine.split(/\s+/)
+  const vrfSlot = BigInt(slotS)
+  const vrfPkBytes = Buffer.from(vrfPkHex, 'hex')
+  const vrfProofBytes = Buffer.from(vrfProofHex, 'hex')
+
+  // Pack views into SharedArrayBuffers (including non-zero byteOffsets).
+  const xmssSab = new SharedArrayBuffer(pkBytes.length + msgBytes.length + sigBytes.length)
+  const pkView = new Uint8Array(xmssSab, 0, pkBytes.length)
+  const msgView = new Uint8Array(xmssSab, pkBytes.length, msgBytes.length)
+  const sigView = new Uint8Array(xmssSab, pkBytes.length + msgBytes.length, sigBytes.length)
+  pkView.set(pkBytes)
+  msgView.set(msgBytes)
+  sigView.set(sigBytes)
+
+  const vrfSab = new SharedArrayBuffer(vrfPkBytes.length + vrfProofBytes.length)
+  const vrfPkView = new Uint8Array(vrfSab, 0, vrfPkBytes.length)
+  const vrfProofView = new Uint8Array(vrfSab, vrfPkBytes.length, vrfProofBytes.length)
+  vrfPkView.set(vrfPkBytes)
+  vrfProofView.set(vrfProofBytes)
+
+  // Static SharedArrayBuffer views verify identically to ArrayBuffer views.
+  assert.equal(exv.xmssVerify(pkView, msgView, sigView), true)
+  assert.equal(exv.vrfVerify(vrfPkView, vrfSlot, vrfProofView), true)
+  assert.throws(() => exv.xmssVerify(pkView, msgView, sigView.subarray(1)))
+  assert.throws(() => exv.vrfVerify(vrfPkView, vrfSlot, vrfProofView.subarray(1)))
+
+  // Mutate the backing SharedArrayBuffers concurrently from a worker thread while verifying.
+  const ctrlSab = new SharedArrayBuffer(4)
+  const ctrl = new Int32Array(ctrlSab)
+  const worker = new Worker(
+    `
+      const { parentPort, workerData } = require('node:worker_threads')
+      const ctrl = new Int32Array(workerData.ctrlSab)
+      const xmss = new Uint8Array(workerData.xmssSab)
+      const vrf = new Uint8Array(workerData.vrfSab)
+      parentPort.postMessage('ready')
+      let i = 0
+      while (Atomics.load(ctrl, 0) === 0) {
+        xmss[i % xmss.length] ^= 0xff
+        vrf[i % vrf.length] ^= 0xff
+        i = (i + 1) | 0
+      }
+    `,
+    { eval: true, workerData: { ctrlSab, xmssSab, vrfSab } },
+  )
+
+  const exitPromise = new Promise((resolve, reject) => {
+    worker.once('exit', (code) => {
+      if (code === 0) resolve()
+      else reject(new Error(`mutation worker exited with code ${code}`))
+    })
+    worker.once('error', reject)
+  })
+  // Prevent an unhandled rejection if the worker errors before `finally` awaits `exitPromise`.
+  exitPromise.catch(() => {})
+
+  try {
+    await new Promise((resolve, reject) => {
+      worker.once('message', resolve)
+      worker.once('error', reject)
+      worker.once('exit', (code) =>
+        reject(new Error(`mutation worker exited before ready (code ${code})`)),
+      )
+    })
+
+    for (let i = 0; i < 200; i++) {
+      assert.equal(typeof exv.xmssVerify(pkView, msgView, sigView), 'boolean')
+      assert.equal(typeof exv.vrfVerify(vrfPkView, vrfSlot, vrfProofView), 'boolean')
+    }
+  } finally {
+    Atomics.store(ctrl, 0, 1)
+    await exitPromise
+  }
+
+  // Restoring valid bytes verifies again.
+  pkView.set(pkBytes)
+  msgView.set(msgBytes)
+  sigView.set(sigBytes)
+  vrfPkView.set(vrfPkBytes)
+  vrfProofView.set(vrfProofBytes)
+  assert.equal(exv.xmssVerify(pkView, msgView, sigView), true)
+  assert.equal(exv.vrfVerify(vrfPkView, vrfSlot, vrfProofView), true)
 })
 
 test('exports size constants', () => {
